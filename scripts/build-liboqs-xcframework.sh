@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_DIR="$ROOT_DIR/NoctweaveCore/liboqs"
 OUTPUT_DIR="$ROOT_DIR/NoctweaveCore/Vendor/liboqs.xcframework"
 MODULE_MAP="$ROOT_DIR/scripts/liboqs-module.modulemap"
+ALGORITHMS="KEM_ml_kem_768;KEM_ml_kem_1024;SIG_ml_dsa_65;SIG_ml_dsa_87"
 source "$ROOT_DIR/scripts/liboqs-version.sh"
 
 for command in cmake xcodebuild; do
@@ -53,7 +54,7 @@ build_slice() {
     -DCMAKE_OSX_SYSROOT="$sysroot" \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
     -DOQS_BUILD_ONLY_LIB=ON \
-    -DOQS_MINIMAL_BUILD="KEM_ml_kem_768;SIG_ml_dsa_65" \
+    -DOQS_MINIMAL_BUILD="$ALGORITHMS" \
     -DOQS_DIST_BUILD=OFF \
     -DOQS_USE_OPENSSL=OFF \
     -DBUILD_SHARED_LIBS=OFF >/dev/null
@@ -76,8 +77,12 @@ xcodebuild -create-xcframework \
   -headers "$WORK_DIR/install-ios-arm64-simulator/include" \
   -output "$GENERATED_DIR" >/dev/null
 
+IFS=';' read -r -a enabled_algorithms <<< "$ALGORITHMS"
 for config in "$GENERATED_DIR"/*/Headers/oqs/oqsconfig.h; do
   grep -q "OQS_VERSION_TEXT \"$LIBOQS_VERSION\"" "$config"
+  for algorithm in "${enabled_algorithms[@]}"; do
+    grep -qx "#define OQS_ENABLE_$algorithm 1" "$config"
+  done
 done
 
 rm -rf "$OUTPUT_DIR"

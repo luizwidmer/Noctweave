@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 private struct StrictGroupRuntimeCodingKey: CodingKey {
@@ -149,6 +148,7 @@ public struct PendingGroupApplicationPublicationV2: Codable, Equatable, Identifi
     public var isStructurallyValid: Bool {
         event.isStructurallyValid
             && envelope.isStructurallyValid
+            && event.version == envelope.version
             && event.groupID == envelope.groupId
             && event.id == envelope.eventId
             && (transportRouteSets == nil || transportRouteSetsAreValid)
@@ -167,6 +167,7 @@ public struct PendingGroupApplicationPublicationV2: Codable, Equatable, Identifi
                 == transportRouteSets.count
             && transportRouteSets.allSatisfy {
                 $0.groupID == event.groupID
+                    && $0.selection == envelope.selection
                     && $0.isStructurallyValid
                     && !$0.usableRoutes(at: preparedAt).isEmpty
             }
@@ -246,7 +247,7 @@ public struct ProcessedGroupApplicationEnvelopeV2: Codable, Equatable, Identifia
     }
 
     public var isStructurallyValid: Bool {
-        envelopeDigest.count == SHA256.byteCount
+        GroupExperimentalParameters(digestByteCount: envelopeDigest.count) != nil
             && processedAt.timeIntervalSince1970.isFinite
     }
 }
@@ -476,10 +477,12 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard idempotencyKey.count == 32,
+        guard let parameters = nextSignedState.parameters,
+              idempotencyKey.count == 32,
               baseEpoch < UInt64.max,
               nextEpoch == baseEpoch + 1,
-              signedCommitDigest.count == 32,
+              signedCommitDigest.count == parameters.digestBytes,
+              signedCommit.selection == parameters.selection,
               signedCommit.groupId == groupId,
               signedCommit.baseEpoch == baseEpoch,
               signedCommit.nextEpoch == nextEpoch,
@@ -489,7 +492,9 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
               nextSignedState.commitDigest == signedCommitDigest,
               nextCryptoState.groupId == groupId,
               nextCryptoState.epoch == nextEpoch,
+              nextCryptoState.selection == parameters.selection,
               localCredentialAfterCommit.groupId == groupId,
+              localCredentialAfterCommit.selection == parameters.selection,
               !transportRecipientCredentials.isEmpty,
               transportRecipientCredentials.count
                 <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials,
@@ -508,7 +513,7 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
                   nextState: nextSignedState,
                   providerCommitBytes: providerCommitBytes
               ).isStructurallyValid,
-              Data(SHA256.hash(data: providerCommitBytes)) == signedCommit.providerCommitDigest,
+              parameters.digest(providerCommitBytes) == signedCommit.providerCommitDigest,
               !providerCommitBytes.isEmpty,
               providerCommitBytes.count <= NoctweaveGroupArchitectureV2.maximumCommitBytes,
               !signedWelcomes.isEmpty,
@@ -521,6 +526,8 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
                   $0.isStructurallyValid
                       && $0.groupId == groupId
                       && $0.epoch == nextEpoch
+                      && $0.profile == parameters.selection.profile
+                      && $0.cipherSuite == parameters.selection.cipherSuite
                       && $0.commitDigest == signedCommitDigest
                       && $0.stateTranscriptHash == nextSignedState.confirmedTranscriptHash
               }),
@@ -534,7 +541,7 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
             return false
         }
         do {
-            let provider = NoctweavePQGroupExperimentalProviderV2()
+            let provider = NoctweavePQGroupExperimentalProviderV2(parameters: parameters)
             if isLocalSelfRemoval {
                 try provider.validateSelfRemovalState(
                     nextCryptoState,
@@ -578,6 +585,7 @@ public struct GroupEpochIntent: Codable, Equatable, Identifiable {
         return transportRouteSets.allSatisfy { routeSet in
             guard let credential = byHandle[routeSet.ownerCredentialHandle] else { return false }
             return routeSet.groupID == groupId
+                && routeSet.selection == nextSignedState.selection
                 && routeSet.ownerAdmissionDigest == credential.admissionDigest
                 && !routeSet.usableRoutes(at: createdAt).isEmpty
                 && (try? routeSet.verifyThrowing(
@@ -685,8 +693,8 @@ public struct GroupEpochForkQuarantine: Codable, Equatable, Identifiable {
 
     public var isStructurallyValid: Bool {
         baseEpoch > 0
-            && acceptedCommitDigest.count == 32
-            && conflictingCommitDigest.count == 32
+            && GroupExperimentalParameters(digestByteCount: acceptedCommitDigest.count) != nil
+            && conflictingCommitDigest.count == acceptedCommitDigest.count
             && acceptedCommitDigest != conflictingCommitDigest
             && quarantinedAt.timeIntervalSince1970.isFinite
     }
@@ -962,6 +970,12 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
             GroupPeerRouteSetCacheV2.self,
             forKey: .peerRouteCache
         )
+        let decodedSignedState = try values.decode(SignedGroupStateV2.self, forKey: .signedState)
+        guard (!isLegacy && !isPreRetirementV6) || decodedSignedState.selection == .experimentalV2 else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Legacy runtime format requires the v2 profile")
+            )
+        }
         self.init(
             formatVersion: Self.version,
             groupId: try values.decode(UUID.self, forKey: .groupId),
@@ -969,7 +983,7 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                 LocalGroupCredentialV2.self,
                 forKey: .localCredential
             ),
-            signedState: try values.decode(SignedGroupStateV2.self, forKey: .signedState),
+            signedState: decodedSignedState,
             cryptoState: try values.decode(GroupCryptoState.self, forKey: .cryptoState),
             epochIntents: intents,
             quarantinedForks: forks,
@@ -1084,6 +1098,10 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
 
     public var isStructurallyValidThrowing: Bool {
         get throws {
+            guard let parameters = signedState.parameters,
+                  signedState.isStructurallyValid,
+                  localCredential.selection == parameters.selection,
+                  cryptoState.selection == parameters.selection else { return false }
             try requireCryptographicRuntime()
             // Bound work before indexing attacker-supplied durable arrays.
             guard events.count <= NoctweaveArchitectureV2.maximumGroupEvents,
@@ -1129,19 +1147,25 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               epochIntents.count <= GroupEpochIntent.maximumJournalEntries,
               Set(epochIntents.map(\.id)).count == epochIntents.count,
               Set(epochIntents.map(\.idempotencyKey)).count == epochIntents.count,
-              epochIntents.allSatisfy({ $0.groupId == groupId && $0.isStructurallyValid }),
+              epochIntents.allSatisfy({
+                  $0.groupId == groupId
+                      && $0.nextSignedState.selection == parameters.selection
+                      && $0.isStructurallyValid
+              }),
               quarantinedForks.count <= Self.maximumQuarantinedForks,
               Set(quarantinedForks.map(\.id)).count == quarantinedForks.count,
               Set(quarantinedForks.map(\.conflictingCommitDigest)).count
                 == quarantinedForks.count,
               quarantinedForks.allSatisfy({
-                  $0.groupId == groupId && $0.isStructurallyValid
+                  $0.groupId == groupId && $0.acceptedCommitDigest.count == parameters.digestBytes
+                      && $0.isStructurallyValid
               }),
               peerEpochJournal.count <= Self.maximumPeerEpochJournalEntries,
               Set(peerEpochJournal.map(\.id)).count == peerEpochJournal.count,
               Set(peerEpochJournal.map(\.baseEpoch)).count == peerEpochJournal.count,
               peerEpochJournal.allSatisfy({
-                  $0.groupId == groupId && $0.isStructurallyValid
+                  $0.groupId == groupId && $0.transitionDigest.count == parameters.digestBytes
+                      && $0.isStructurallyValid
               }),
               zip(peerEpochJournal, peerEpochJournal.dropFirst()).allSatisfy({
                   $0.baseEpoch < $1.baseEpoch
@@ -1152,7 +1176,8 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               Set(peerForkQuarantines.map(\.conflictingArtifactDigest)).count
                 == peerForkQuarantines.count,
               peerForkQuarantines.allSatisfy({
-                  $0.groupId == groupId && $0.isStructurallyValid
+                  $0.groupId == groupId && $0.transitionDigest.count == parameters.digestBytes
+                      && $0.isStructurallyValid
               }),
               pendingLocalCredentials.count
                 <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials,
@@ -1161,6 +1186,7 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               try pendingLocalCredentials.allSatisfy({
                   let structurallyValid = try $0.isStructurallyValidThrowing
                   return $0.groupId == groupId
+                      && $0.selection == parameters.selection
                       && $0.memberHandle == localCredential.memberHandle
                       && $0.credentialHandle != localCredential.credentialHandle
                       && structurallyValid
@@ -1171,7 +1197,11 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                       clientTransactionID: $0.clientTransactionID
                   )
               }).count == events.count,
-              events.allSatisfy({ $0.groupID == groupId && $0.isStructurallyValid }),
+              events.allSatisfy({
+                  $0.groupID == groupId
+                      && $0.version == parameters.version
+                      && $0.isStructurallyValid
+              }),
               protectedApplicationEventIDs == protectedApplicationEventIDs.sorted(by: {
                   $0.uuidString < $1.uuidString
               }),
@@ -1191,6 +1221,7 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                       && !pendingEventIDs.contains(retiredID)
               }),
               applicationVerificationLegacyThroughEpoch <= signedState.epoch,
+              parameters == .experimentalV2 || applicationVerificationLegacyThroughEpoch == 0,
               Set(applicationVerificationReceipts.map(\.eventID)).count
                 == applicationVerificationReceipts.count,
               Set(applicationVerificationReceipts.map {
@@ -1199,12 +1230,13 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               applicationVerificationReceipts.allSatisfy({ receipt in
                   receipt.isStructurallyValid
                       && receipt.groupID == groupId
+                      && receipt.transcriptHash.count == parameters.digestBytes
                       && receipt.epoch > applicationVerificationLegacyThroughEpoch
+                      && receipt.epoch <= signedState.epoch
+                      && (receipt.epoch != signedState.epoch
+                          || receipt.transcriptHash == signedState.confirmedTranscriptHash)
                       && (receipt.outcome != .accepted || (
-                          eventsByID[receipt.eventID].map { event in
-                              event.digest == receipt.eventDigest
-                                  && event.authorCredentialHandle == receipt.credentialHandle
-                          } ?? false
+                          eventsByID[receipt.eventID].map { receipt.matches(event: $0) } ?? false
                       ))
               }),
               applicationVerificationFrontiers == applicationVerificationFrontiers.sorted(
@@ -1216,6 +1248,7 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               applicationVerificationFrontiers.allSatisfy({ frontier in
                   frontier.isStructurallyValid
                       && frontier.groupID == groupId
+                      && frontier.transcriptHash.count == parameters.digestBytes
                       && frontier.epoch > applicationVerificationLegacyThroughEpoch
                       && frontier.epoch <= signedState.epoch
                       && (frontier.epoch != signedState.epoch || (
@@ -1234,7 +1267,9 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               protectedApplicationVerificationBindings.allSatisfy({ binding in
                   binding.isStructurallyValid
                       && protectedIDs.contains(binding.eventID)
-                      && binding.frontiers.allSatisfy { $0.groupID == groupId }
+                      && binding.frontiers.allSatisfy {
+                          $0.groupID == groupId && $0.transcriptHash.count == parameters.digestBytes
+                      }
               }),
               applicationVerificationSequenceIsValid,
               Set(pendingApplicationPublications.map(\.id)).count
@@ -1242,6 +1277,7 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               pendingEventIDs.count == pendingApplicationPublications.count,
               pendingApplicationPublications.allSatisfy({ pending in
                   guard pending.event.groupID == groupId,
+                        pending.envelope.selection == parameters.selection,
                         pending.isStructurallyValid,
                         eventsByID[pending.event.id] == pending.event else { return false }
                   guard let routes = pending.transportRouteSets else { return true }
@@ -1267,7 +1303,9 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                 <= NoctweaveArchitectureV2.maximumProcessedGroupEnvelopes,
               Set(processedApplicationEnvelopes.map(\.eventID)).count
                 == processedApplicationEnvelopes.count,
-              processedApplicationEnvelopes.allSatisfy(\.isStructurallyValid),
+              processedApplicationEnvelopes.allSatisfy({
+                  $0.envelopeDigest.count == parameters.digestBytes && $0.isStructurallyValid
+              }),
               outboundTransportOperations.count
                 <= GroupOpaqueRouteOutboundOperationV2.maximumJournalEntries,
               Set(outboundTransportOperations.map(\.id)).count
@@ -1277,9 +1315,12 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               }).count == outboundTransportOperations.count,
               outboundTransportOperations.allSatisfy({
                   $0.groupID == groupId && $0.isStructurallyValid
+                      && $0.destinationSnapshots.allSatisfy { $0.routeSet.selection == parameters.selection }
               }),
               inboundTransport.isStructurallyValid,
-              inboundTransport.advertisedRouteSet.map({ $0.groupID == groupId }) ?? true,
+              inboundTransport.advertisedRouteSet.map({
+                  $0.groupID == groupId && $0.selection == parameters.selection
+              }) ?? true,
               inboundTransport.advertisedRouteAnnouncement.map({
                   $0.groupID == groupId
                       && $0.routeSet == inboundTransport.advertisedRouteSet
@@ -1292,6 +1333,14 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
               }),
               inboundTransport.epochStaging.transitions.allSatisfy({
                   $0.commit.groupId == groupId
+                      && $0.commit.selection == parameters.selection
+                      && $0.nextState.selection == parameters.selection
+              }),
+              inboundTransport.epochStaging.welcomes.allSatisfy({
+                  $0.groupId == groupId
+                      && $0.version == parameters.version
+                      && $0.profile == parameters.selection.profile
+                      && $0.cipherSuite == parameters.selection.cipherSuite
               }),
               try peerRouteCache.validated(
                   against: signedState,
@@ -1369,9 +1418,11 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                 <= Self.maximumDurableEncodedBytes else {
                 return false
             }
+            let provider = NoctweavePQGroupExperimentalProviderV2(parameters: parameters)
             if let deletionState {
                 guard localRemoval == nil,
                       deletionState.isStructurallyValid,
+                      deletionState.deletedState.tombstone.selection == parameters.selection,
                       deletionState.deletedState.tombstone.groupId == groupId,
                       deletionState.deletedState.tombstone.baseEpoch == signedState.epoch,
                       signedState.epoch == cryptoState.epoch,
@@ -1385,14 +1436,15 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                       }) else {
                     return false
                 }
-            _ = try deletionState.deletedState.verified(previousState: signedState)
-            try NoctweavePQGroupExperimentalProviderV2().validateActiveState(
-                cryptoState,
-                signedState: signedState,
-                localCredential: localCredential
-            )
-        } else if let localRemoval {
+                _ = try deletionState.deletedState.verified(previousState: signedState)
+                try provider.validateActiveState(
+                    cryptoState,
+                    signedState: signedState,
+                    localCredential: localCredential
+                )
+            } else if let localRemoval {
                 guard localRemoval.isStructurallyValid,
+                      localRemoval.transitionDigest.count == parameters.digestBytes,
                       localRemoval.groupId == groupId,
                       localRemoval.memberHandle == localCredential.memberHandle,
                       localRemoval.removedCredentialHandle == localCredential.credentialHandle,
@@ -1410,15 +1462,15 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
                       peerEpochJournal.last?.transitionDigest == localRemoval.transitionDigest else {
                     return false
                 }
-        } else {
-            guard signedState.epoch == cryptoState.epoch else { return false }
-            try NoctweavePQGroupExperimentalProviderV2().validateActiveState(
-                cryptoState,
-                signedState: signedState,
-                localCredential: localCredential
-            )
-            guard try verificationFrontiersMatchCryptoState() else { return false }
-        }
+            } else {
+                guard signedState.epoch == cryptoState.epoch else { return false }
+                try provider.validateActiveState(
+                    cryptoState,
+                    signedState: signedState,
+                    localCredential: localCredential
+                )
+                guard try verificationFrontiersMatchCryptoState(provider: provider) else { return false }
+            }
             return true
         }
     }
@@ -1465,12 +1517,13 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
         return lastByChain.isEmpty
     }
 
-    private func verificationFrontiersMatchCryptoState() throws -> Bool {
+    private func verificationFrontiersMatchCryptoState(
+        provider: NoctweavePQGroupExperimentalProviderV2
+    ) throws -> Bool {
         guard signedState.epoch > applicationVerificationLegacyThroughEpoch else {
             return !applicationVerificationFrontiers.contains { $0.epoch == signedState.epoch }
         }
-        let positions = try NoctweavePQGroupExperimentalProviderV2()
-            .applicationCounterPositions(state: cryptoState, signedState: signedState)
+        let positions = try provider.applicationCounterPositions(state: cryptoState, signedState: signedState)
         var currentFrontiers: [GroupScopedCredentialHandleV2:
             GroupApplicationVerificationFrontierV2] = [:]
         for frontier in applicationVerificationFrontiers
@@ -1541,7 +1594,9 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
         guard Set(epochIntents.map(\.id)).count == epochIntents.count,
               Set(epochIntents.map(\.idempotencyKey)).count == epochIntents.count,
               epochIntents.allSatisfy({
-                  $0.groupId == groupId && $0.isStructurallyValid
+                  $0.groupId == groupId
+                      && $0.nextSignedState.selection == signedState.selection
+                      && $0.isStructurallyValid
               }) else {
             throw GroupRuntimeError.invalidRecord
         }
@@ -1755,7 +1810,10 @@ public struct GroupRuntimeRecord: Codable, Equatable, Identifiable {
     }
 
     fileprivate func requireCryptographicRuntime() throws {
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        guard let parameters = signedState.parameters else {
+            throw GroupRuntimeError.invalidRecord
+        }
+        try parameters.requireAlgorithms(
             signingPublicKey: signedState.memberCredentials.first?.signingPublicKey
                 ?? localCredential.signingKey.publicKeyData,
             agreementPublicKey: signedState.memberCredentials.first?.agreementPublicKey
@@ -1780,7 +1838,8 @@ public actor NoctweavePQGroupRuntimeV2 {
         persistence: any GroupRuntimeRecordPersistence,
         provider: NoctweavePQGroupExperimentalProviderV2 = .init()
     ) throws {
-        guard try record.isStructurallyValidThrowing else {
+        guard record.signedState.selection == provider.runtimeSelection,
+              try record.isStructurallyValidThrowing else {
             throw GroupRuntimeError.invalidRecord
         }
         self.record = record
@@ -1792,11 +1851,9 @@ public actor NoctweavePQGroupRuntimeV2 {
         record: GroupRuntimeRecord,
         persistence: any GroupRuntimeRecordPersistence
     ) async throws -> NoctweavePQGroupRuntimeV2 {
-        guard try record.isStructurallyValidThrowing else {
-            throw GroupRuntimeError.invalidRecord
-        }
+        let runtime = try NoctweavePQGroupRuntimeV2(record: record, persistence: persistence)
         try await persistence.save(record)
-        return try NoctweavePQGroupRuntimeV2(record: record, persistence: persistence)
+        return runtime
     }
 
     public static func open(
@@ -1819,22 +1876,34 @@ public actor NoctweavePQGroupRuntimeV2 {
         observedAt: Date,
         persistence: any GroupRuntimeRecordPersistence
     ) async throws -> NoctweavePQGroupRuntimeV2 {
+        let provider = NoctweavePQGroupExperimentalProviderV2()
+        let selection = provider.runtimeSelection
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              anchor.baseState.selection == selection,
+              transition.commit.selection == selection,
+              transition.nextState.selection == selection,
+              localCredential.selection == selection,
+              welcome.version == parameters.version,
+              welcome.profile == selection.profile,
+              welcome.cipherSuite == selection.cipherSuite else {
+            throw GroupRuntimeError.unsolicitedJoin
+        }
         guard try await persistence.load() == nil else {
             throw GroupRuntimeError.unsolicitedJoin
         }
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        try parameters.requireAlgorithms(
             signingPublicKey: anchor.baseState.memberCredentials.first?.signingPublicKey
                 ?? localCredential.signingKey.publicKeyData,
             agreementPublicKey: anchor.baseState.memberCredentials.first?.agreementPublicKey
                 ?? localCredential.agreementKey.publicKeyData
         )
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        try parameters.requireAlgorithms(
             signingPublicKey: transition.nextState.memberCredentials.first?.signingPublicKey
                 ?? localCredential.signingKey.publicKeyData,
             agreementPublicKey: transition.nextState.memberCredentials.first?.agreementPublicKey
                 ?? localCredential.agreementKey.publicKeyData
         )
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        try parameters.requireAlgorithms(
             signingPublicKey: localCredential.signingKey.publicKeyData,
             agreementPublicKey: localCredential.agreementKey.publicKeyData
         )
@@ -1876,7 +1945,6 @@ public actor NoctweavePQGroupRuntimeV2 {
         }
         _ = try welcome.verified(against: transition.nextState, now: observedAt)
 
-        let provider = NoctweavePQGroupExperimentalProviderV2()
         let currentMembership = try provider.membership(from: anchor.baseState)
         let proposedMembership = try provider.membership(from: transition.nextState)
         let acceptance = try acceptedPeerEpoch(
@@ -1965,7 +2033,7 @@ public actor NoctweavePQGroupRuntimeV2 {
                   let checkpointReceipt = record.applicationVerificationReceipt(
                       for: newEventID
                   ), checkpointReceipt.outcome == .accepted,
-                  checkpointReceipt.eventDigest == next.digest,
+                  checkpointReceipt.matches(event: next),
                   binding.frontiers.contains(where: {
                       $0.epoch == checkpointReceipt.epoch
                           && $0.credentialHandle == checkpointReceipt.credentialHandle
@@ -2073,7 +2141,7 @@ public actor NoctweavePQGroupRuntimeV2 {
               }),
               let receipt = record.applicationVerificationReceipt(for: binding.eventID),
               receipt.outcome == .accepted,
-              receipt.eventDigest == event.digest,
+              receipt.matches(event: event),
               binding.frontiers.contains(where: {
                   $0.epoch == receipt.epoch
                       && $0.credentialHandle == receipt.credentialHandle
@@ -2147,8 +2215,9 @@ public actor NoctweavePQGroupRuntimeV2 {
             return retained
         }
         try requireActiveRuntime()
-        guard idempotencyKey.count == SHA256.byteCount,
-              reasonDigest?.count ?? SHA256.byteCount == SHA256.byteCount,
+        guard let parameters = record.signedState.parameters,
+              idempotencyKey.count == 32,
+              reasonDigest.map({ $0.count == parameters.digestBytes }) ?? true,
               createdAt.timeIntervalSince1970.isFinite else {
             throw GroupRuntimeError.invalidDeletion
         }
@@ -2207,8 +2276,9 @@ public actor NoctweavePQGroupRuntimeV2 {
     ) async throws -> SignedDeletedGroupStateV2 {
         guard tombstone.isStructurallyValid,
               tombstone.groupId == record.groupId,
+              tombstone.selection == provider.runtimeSelection,
               observedAt.timeIntervalSince1970.isFinite,
-              let artifactDigest = Self.exactArtifactDigest(tombstone) else {
+              let artifactDigest = exactGroupDeletionArtifactDigest(tombstone) else {
             throw GroupRuntimeError.invalidDeletion
         }
         if let deletion = record.deletionState {
@@ -2258,6 +2328,7 @@ public actor NoctweavePQGroupRuntimeV2 {
         try requireActiveRuntime()
         guard try credential.isStructurallyValidThrowing,
               credential.groupId == record.groupId,
+              credential.selection == provider.runtimeSelection,
               credential.memberHandle == record.localCredential.memberHandle,
               credential.credentialHandle != record.localCredential.credentialHandle,
               !record.pendingLocalCredentials.contains(where: {
@@ -2280,7 +2351,9 @@ public actor NoctweavePQGroupRuntimeV2 {
         at date: Date = Date()
     ) async throws -> GroupApplicationEnvelopeV2 {
         try requireActiveRuntime()
-        guard event.isStructurallyValid,
+        guard let parameters = record.signedState.parameters,
+              event.isStructurallyValid,
+              event.version == parameters.version,
               event.groupID == record.groupId,
               event.authorMemberHandle == record.localCredential.memberHandle,
               event.authorCredentialHandle == record.localCredential.credentialHandle,
@@ -2349,12 +2422,10 @@ public actor NoctweavePQGroupRuntimeV2 {
         guard pending.isStructurallyValid else {
             throw GroupRuntimeError.invalidRecord
         }
-        let envelopeDigest = Data(SHA256.hash(
-            data: try NoctweaveCoder.encode(sealed.envelope, sortedKeys: true)
-        ))
+        let envelopeDigest = try parameters.digest(sealed.envelope)
         let verification = try advancedApplicationVerification(
             envelope: sealed.envelope, envelopeDigest: envelopeDigest,
-            eventDigest: event.digest, outcome: .accepted
+            eventDigest: parameters.digest(eventBytes), outcome: .accepted
         )
         try await persist(record.replacing(
             cryptoState: sealed.state,
@@ -2395,13 +2466,15 @@ public actor NoctweavePQGroupRuntimeV2 {
         at date: Date = Date()
     ) async throws -> GroupConversationEventV2 {
         try requireActiveRuntime()
-        guard envelope.isStructurallyValid,
+        guard let parameters = record.signedState.parameters,
+              envelope.isStructurallyValid,
               envelope.groupId == record.groupId,
+              envelope.selection == parameters.selection,
               date.timeIntervalSince1970.isFinite,
               let encodedEnvelope = try? NoctweaveCoder.encode(envelope, sortedKeys: true) else {
             throw GroupRuntimeError.invalidRecord
         }
-        let envelopeDigest = Data(SHA256.hash(data: encodedEnvelope))
+        let envelopeDigest = parameters.digest(encodedEnvelope)
         if let processed = record.processedApplicationEnvelopes.first(where: {
             $0.eventID == envelope.eventId
         }) {
@@ -2447,6 +2520,7 @@ public actor NoctweavePQGroupRuntimeV2 {
             throw GroupRuntimeError.conflictingApplicationEnvelope
         }
         guard event.groupID == record.groupId,
+              event.version == envelope.version,
               event.id == envelope.eventId,
               event.authorCredentialHandle == envelope.senderCredentialHandle,
               let author = record.signedState.activeCredentials.first(where: {
@@ -2517,6 +2591,8 @@ public actor NoctweavePQGroupRuntimeV2 {
         case .replaceCredential:
             guard let replacementLocalCredential,
                   let admissionProjection,
+                  replacementLocalCredential.selection == provider.runtimeSelection,
+                  admissionProjection.selection == provider.runtimeSelection,
                   let projectionDigest = admissionProjection.digest,
                   replacementLocalCredential.groupId == record.groupId,
                   replacementLocalCredential.memberHandle == record.localCredential.memberHandle,
@@ -2758,7 +2834,18 @@ public actor NoctweavePQGroupRuntimeV2 {
         if record.deletionState != nil {
             throw GroupRuntimeError.groupDeleted
         }
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        let selection = provider.runtimeSelection
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              transition.commit.selection == selection,
+              transition.nextState.selection == selection,
+              welcome.map({
+                  $0.version == parameters.version
+                      && $0.profile == selection.profile
+                      && $0.cipherSuite == selection.cipherSuite
+              }) ?? true else {
+            throw GroupRuntimeError.invalidPeerEpoch
+        }
+        try parameters.requireAlgorithms(
             signingPublicKey: transition.nextState.memberCredentials.first?.signingPublicKey
                 ?? record.localCredential.signingKey.publicKeyData,
             agreementPublicKey: transition.nextState.memberCredentials.first?.agreementPublicKey
@@ -3126,6 +3213,9 @@ public actor NoctweavePQGroupRuntimeV2 {
     }
 
     func persist(_ candidate: GroupRuntimeRecord) async throws {
+        guard candidate.signedState.selection == provider.runtimeSelection else {
+            throw GroupRuntimeError.invalidRecord
+        }
         let compacted = try candidate.compactedDurableState()
         guard try compacted.isStructurallyValidThrowing else {
             throw GroupRuntimeError.invalidRecord
@@ -3135,19 +3225,15 @@ public actor NoctweavePQGroupRuntimeV2 {
     }
 
     func requireActiveRuntime() throws {
+        guard record.signedState.selection == provider.runtimeSelection else {
+            throw GroupRuntimeError.invalidRecord
+        }
         guard record.deletionState == nil else {
             throw GroupRuntimeError.groupDeleted
         }
         guard record.localRemoval == nil else {
             throw GroupRuntimeError.localCredentialRemoved
         }
-    }
-
-    private static func exactArtifactDigest<T: Encodable>(_ artifact: T) -> Data? {
-        guard let bytes = try? NoctweaveCoder.encode(artifact, sortedKeys: true) else {
-            return nil
-        }
-        return Data(SHA256.hash(data: bytes))
     }
 
     private func retainDeletionConflict(
@@ -3172,21 +3258,23 @@ public actor NoctweavePQGroupRuntimeV2 {
         currentMembership: GroupProviderMembershipV2,
         proposedMembership: GroupProviderMembershipV2
     ) throws -> GroupCryptoAcceptedEpochV2 {
+        let selection = transition.commit.selection
         guard transition.isStructurallyValid,
               let signedCommitDigest = transition.commit.digest,
               currentMembership.groupId == transition.commit.groupId,
               currentMembership.epoch == transition.commit.baseEpoch,
               proposedMembership.groupId == transition.commit.groupId,
               proposedMembership.epoch == transition.commit.nextEpoch,
-              currentMembership.selection == .currentExperimental,
-              proposedMembership.selection == .currentExperimental else {
+              transition.nextState.selection == selection,
+              currentMembership.selection == selection,
+              proposedMembership.selection == selection else {
             throw GroupRuntimeError.invalidPeerEpoch
         }
         let proposal = GroupCryptoEpochProposalV2(
             groupId: transition.commit.groupId,
             baseEpoch: transition.commit.baseEpoch,
             nextEpoch: transition.commit.nextEpoch,
-            selection: .currentExperimental,
+            selection: selection,
             currentMembershipDigest: currentMembership.membershipDigest,
             proposedMembershipDigest: proposedMembership.membershipDigest,
             authorCredentialHandle: transition.commit.authorCredentialHandle
@@ -3274,11 +3362,12 @@ public actor NoctweavePQGroupRuntimeV2 {
             return (record.applicationVerificationReceipts,
                     record.applicationVerificationFrontiers)
         }
-        guard let previous = record.verificationFrontier(
+        guard let parameters = record.signedState.parameters,
+              let previous = record.verificationFrontier(
             epoch: envelope.epoch, credential: envelope.senderCredentialHandle
         ), previous.nextCounter == envelope.messageCounter,
         previous.transcriptHash == envelope.transcriptHash,
-        envelopeDigest.count == SHA256.byteCount else {
+        envelopeDigest.count == parameters.digestBytes else {
             throw GroupRuntimeError.invalidRecord
         }
         let digest = GroupApplicationVerificationReceiptV2.nextDigest(

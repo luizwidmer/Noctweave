@@ -1,0 +1,10 @@
+{
+  "liboqsVersion": "0.16.0",
+  "liboqsCommit": "5a1a854b0dc9f2141bdc771c555ee60c37950183",
+  "emscriptenVersion": "7.0.1",
+  "emscriptenCommit": "ac0578743420bcbe9a4f77d0b6599c25f8d43702",
+  "sha256": {
+    "noctweave_oqs.js": "9608fb1bdd935d662b560a6acbb515e6acd9177b690dae16555d21f2014d4a39",
+    "noctweave_oqs.wasm": "c9133bbbf1e8974f47182e28811728de1995d2cd95af368b0678f899599081b4"
+  }
+}

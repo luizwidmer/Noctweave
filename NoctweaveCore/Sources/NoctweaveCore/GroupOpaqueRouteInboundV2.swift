@@ -986,9 +986,11 @@ extension NoctweavePQGroupRuntimeV2 {
                     ProtocolEnvelopeV1.self,
                     from: pending.payload
                 )
+                let selection = record.signedState.selection
                 switch protocolEnvelope {
                 case .groupApplicationV2(let envelope):
-                    guard envelope.groupId == record.groupId else {
+                    guard envelope.selection == selection,
+                          envelope.groupId == record.groupId else {
                         throw GroupOpaqueRouteInboundV2Error.unsupportedEnvelope
                     }
                     let wasProcessed = record.processedApplicationEnvelopes.contains {
@@ -997,13 +999,16 @@ extension NoctweavePQGroupRuntimeV2 {
                     let event = try await processApplicationEnvelope(envelope, at: date)
                     if !wasProcessed { receivedEvents.append(event) }
                 case .groupCommitV2(let transition):
-                    guard transition.commit.groupId == record.groupId else {
+                    guard transition.commit.selection == selection,
+                          transition.commit.groupId == record.groupId else {
                         throw GroupOpaqueRouteInboundV2Error.unsupportedEnvelope
                     }
                     try await stageInboundTransition(transition)
                     try await convergeInboundEpochStaging(observedAt: date)
                 case .groupWelcomeV2(let welcome):
-                    guard welcome.groupId == record.groupId,
+                    guard welcome.profile == selection.profile,
+                          welcome.cipherSuite == selection.cipherSuite,
+                          welcome.groupId == record.groupId,
                           welcome.destinationCredentialHandle
                             == record.localCredential.credentialHandle
                             || record.pendingLocalCredentials.contains(where: {
@@ -1014,12 +1019,14 @@ extension NoctweavePQGroupRuntimeV2 {
                     try await stageInboundWelcome(welcome)
                     try await convergeInboundEpochStaging(observedAt: date)
                 case .groupDeletionV2(let tombstone):
-                    guard tombstone.groupId == record.groupId else {
+                    guard tombstone.selection == selection,
+                          tombstone.groupId == record.groupId else {
                         throw GroupOpaqueRouteInboundV2Error.unsupportedEnvelope
                     }
                     _ = try await processDeletionTombstone(tombstone, observedAt: date)
                 case .groupRouteSetV2(let announcement):
-                    guard announcement.groupID == record.groupId else {
+                    guard announcement.routeSet.selection == selection,
+                          announcement.groupID == record.groupId else {
                         throw GroupOpaqueRouteInboundV2Error.unsupportedEnvelope
                     }
                     try await acceptPeerRouteSetAnnouncement(

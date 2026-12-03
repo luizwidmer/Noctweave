@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
+NOCTWEB_OQS = ROOT / "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS"
 
 
 def sha256_file(path):
@@ -79,6 +80,27 @@ def docker_components():
                 }
             )
 
+        sqlite = re.search(r"\bsqlite_apk=/tmp/sqlite-libs-([0-9.]+-r[0-9]+)\.apk", text)
+        if sqlite:
+            version = sqlite.group(1)
+            pin_file = path.relative_to(ROOT)
+            packages = re.findall(r"\b(aarch64|x86_64)\) sqlite_sha256=([0-9a-f]{64})", text)
+            if sorted(arch for arch, _ in packages) != ["aarch64", "x86_64"]:
+                raise ValueError(f"Missing one or more SQLite architecture pins in {pin_file}")
+            for arch, digest in packages:
+                components.append(
+                    {
+                        "type": "alpine-package",
+                        "name": "sqlite-libs",
+                        "version": version,
+                        "revision": digest,
+                        "source": f"https://dl-cdn.alpinelinux.org/alpine/edge/main/{arch}/sqlite-libs-{version}.apk",
+                        "architecture": arch,
+                        "stage": f"{path.parent.name}-{arch}",
+                        "pinFile": str(pin_file),
+                    }
+                )
+
         liboqs_match = re.search(r"^ARG\s+LIBOQS_VERSION=([^\s]+)", text, flags=re.MULTILINE)
         if liboqs_match:
             version = liboqs_match.group(1)
@@ -99,7 +121,7 @@ def docker_components():
 
 def caddy_go_components():
     dockerfile = ROOT / "NoctweaveRelayServer" / "Dockerfile.caddy-l4"
-    patch = ROOT / "NoctweaveRelayServer" / "CaddyPatches" / "go-jose-v3-rsa-limit.patch"
+    patch_dir = dockerfile.parent / "CaddyPatches"
     text = read_text(dockerfile)
     pins = {}
 
@@ -116,11 +138,18 @@ def caddy_go_components():
     caddy = re.search(r"\bxcaddy build (v[0-9][^\s\\]+)", text)
     xcaddy = re.search(r"go install github.com/caddyserver/xcaddy/cmd/xcaddy@(v[0-9][^\s\\]+)", text)
     jose_v3 = re.search(r"go mod download github.com/go-jose/go-jose/v3@(v[0-9][^\s\\]+)", text)
-    if not (caddy and xcaddy and jose_v3 and patch.is_file()):
-        raise ValueError("Caddy Go dependencies or the local go-jose/v3 patch are missing")
+    go_version = re.search(r'"\$\(go env GOVERSION\)" = (go[0-9.]+)', text)
+    if not (caddy and xcaddy and jose_v3 and go_version):
+        raise ValueError("Caddy Go dependency or toolchain pins are missing")
     pins["github.com/caddyserver/caddy/v2"] = caddy.group(1)
     pins["github.com/caddyserver/xcaddy"] = xcaddy.group(1)
     pins["github.com/go-jose/go-jose/v3"] = jose_v3.group(1)
+    patches = {
+        "github.com/go-jose/go-jose/v3": patch_dir / "go-jose-v3-rsa-limit.patch",
+        "github.com/caddyserver/caddy/v2": patch_dir / f"caddy-{caddy.group(1)}-noctweave-cnsa2-tls.patch",
+        "stdlib": patch_dir / f"{go_version.group(1)}-noctweave-cnsa2-tls.patch",
+    }
+    pins["stdlib"] = go_version.group(1).removeprefix("go")
 
     components = []
     for module, version in sorted(pins.items()):
@@ -128,12 +157,13 @@ def caddy_go_components():
             "type": "go-module",
             "name": module,
             "version": version,
-            "source": f"https://{re.sub(r'/v[0-9]+$', '', module) if module.startswith('github.com/') else module}",
+            "source": "https://go.dev/src/" if module == "stdlib" else
+                      f"https://{re.sub(r'/v[0-9]+$', '', module) if module.startswith('github.com/') else module}",
             "pinFile": str(dockerfile.relative_to(ROOT)),
         }
         if module == "github.com/caddyserver/xcaddy":
             component["buildOnly"] = True
-        if module == "github.com/go-jose/go-jose/v3":
+        if patch := patches.get(module):
             component["patchFile"] = str(patch.relative_to(ROOT))
             component["patchSha256"] = sha256_file(patch)
         components.append(component)
@@ -149,10 +179,13 @@ def python_components():
         requirement = line.strip()
         if not requirement or requirement.startswith("#"):
             continue
-        match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+-]+)", requirement)
+        match = re.fullmatch(
+            r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+-]+)((?: --hash=sha256:[0-9a-f]{64})+)",
+            requirement,
+        )
         if match is None:
-            raise ValueError(f"Unpinned Python dependency in {path}: {requirement}")
-        name, version = match.groups()
+            raise ValueError(f"Python dependency in {path} needs a version and wheel digests: {requirement}")
+        name, version, hash_options = match.groups()
         components.append(
             {
                 "type": "python-package",
@@ -161,6 +194,7 @@ def python_components():
                 "revision": None,
                 "source": f"https://pypi.org/project/{name}/{version}/",
                 "pinFile": str(path.relative_to(ROOT)),
+                "wheelSha256": re.findall(r"sha256:([0-9a-f]{64})", hash_options),
             }
         )
     return components
@@ -235,6 +269,24 @@ def vendored_components():
                 "fileCount": len(files),
             }
         )
+    wasm_provenance = NOCTWEB_OQS / "provenance.json"
+    wasm_metadata = json.loads(read_text(wasm_provenance))
+    for filename in ("noctweave_oqs.js", "noctweave_oqs.wasm"):
+        path = NOCTWEB_OQS / filename
+        digest = sha256_file(path)
+        if digest != wasm_metadata["sha256"][filename]:
+            raise ValueError(f"Noctweb WASM provider asset does not match its pin: {filename}")
+        components.append({
+            "type": "vendored-binary" if path.suffix == ".wasm" else "vendored-source",
+            "name": filename,
+            "version": wasm_metadata["liboqsVersion"],
+            "revision": digest,
+            "upstreamRevision": wasm_metadata["liboqsCommit"],
+            "source": path.relative_to(ROOT).as_posix(),
+            "pinFile": wasm_provenance.relative_to(ROOT).as_posix(),
+            "emscriptenVersion": wasm_metadata["emscriptenVersion"],
+            "emscriptenRevision": wasm_metadata["emscriptenCommit"],
+        })
     yubikit = ROOT / "NoctweaveSecurityKeys" / "Vendor" / "YubiKit"
     if yubikit.exists():
         metadata = json.loads(read_text(yubikit / "upstream.json"))
@@ -317,11 +369,14 @@ def make_sbom():
             "NoctweaveRelayServer/Dockerfile",
             "NoctweaveRelayServer/Dockerfile.caddy-l4",
             "NoctweaveRelayServer/CaddyPatches/go-jose-v3-rsa-limit.patch",
+            "NoctweaveRelayServer/CaddyPatches/go1.27.4-noctweave-cnsa2-tls.patch",
+            "NoctweaveRelayServer/CaddyPatches/caddy-v2.11.9-noctweave-cnsa2-tls.patch",
             "NoctweaveRelayServer/Dockerfile.coturn",
             "NoctweaveRelayServer/ReticulumBridge/Dockerfile",
             "NoctweaveRelayServer/ReticulumBridge/requirements.txt",
             "NoctweaveRelayServer/package.json",
             "NoctweaveRelayServer/bun.lock",
+            NOCTWEB_OQS.relative_to(ROOT).as_posix(),
             "NoctweaveCore/Vendor/liboqs.xcframework",
             "NoctweaveSecurityKeys/Vendor/YubiKit",
         ],
@@ -346,11 +401,13 @@ def cyclonedx_component(component):
         image_name = name or "unknown"
         image_version = component.get("version")
         purl = f"pkg:docker/{image_name}@{image_version}" if image_version else f"pkg:docker/{image_name}"
+    elif component_type == "alpine-package":
+        purl = f"pkg:apk/alpine/{name}@{version}?arch={component['architecture']}&distro=alpine-edge"
     elif component_type == "go-module":
         purl = f"pkg:golang/{name}@{version}"
     elif name == "YubiKit Swift":
         purl = f"pkg:github/Yubico/yubikit-swift@{version}"
-    elif name == "liboqs":
+    elif name in ("liboqs", "noctweave_oqs.wasm"):
         purl = f"pkg:github/open-quantum-safe/liboqs@{version}"
 
     source = component.get("source")
@@ -386,6 +443,13 @@ def cyclonedx_component(component):
         payload.setdefault("properties", []).append({
             "name": "noctweave:upstreamRevision", "value": component["upstreamRevision"]
         })
+    for digest in component.get("wheelSha256", []):
+        payload.setdefault("properties", []).append({"name": "noctweave:wheelSha256", "value": digest})
+    for name in ("emscriptenVersion", "emscriptenRevision"):
+        if component.get(name):
+            payload.setdefault("properties", []).append({
+                "name": f"noctweave:{name}", "value": component[name]
+            })
     if component.get("patchFile"):
         external_references.append({"type": "vcs", "url": f"file:{component['patchFile']}"})
     if component.get("patchSha256"):

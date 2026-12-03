@@ -221,6 +221,7 @@ public struct RelayClient {
         return try await withTimeout(seconds: timeout) {
             let (data, response) = try await BoundedURLSessionLoader.load(
                 httpRequest,
+                configuration: Self.relaySessionConfiguration(),
                 maximumBytes: policy.maximumResponseBytes,
                 expectedLeafCertificateSHA256: endpoint.tlsCertificateFingerprintSHA256,
                 observedLeafCertificateSHA256: observedLeafCertificateSHA256
@@ -253,7 +254,7 @@ public struct RelayClient {
             throw RelayNetworkError.invalidResponse
         }
 
-        let session = makeURLSession(observedLeafCertificateSHA256: observedLeafCertificateSHA256)
+        let session = makeWebSocketSession(observedLeafCertificateSHA256: observedLeafCertificateSHA256)
         let task = session.webSocketTask(with: url)
         task.resume()
         defer {
@@ -328,23 +329,23 @@ public struct RelayClient {
         return .badHTTPStatus(code: response.statusCode, bodySummary: summary)
     }
 
-    private func makeURLSession(
+    private func makeWebSocketSession(
         observedLeafCertificateSHA256: (@Sendable (Data) -> Void)?
     ) -> URLSession {
-        let delegate: RelayTLSSessionDelegate? = {
-            guard endpoint.tlsCertificateFingerprintSHA256 != nil || observedLeafCertificateSHA256 != nil else {
-                return nil
-            }
-            return RelayTLSSessionDelegate(
+        return URLSession(
+            configuration: Self.relaySessionConfiguration(),
+            delegate: RelayWebSocketSessionDelegate(
                 expectedLeafCertificateSHA256: endpoint.tlsCertificateFingerprintSHA256,
                 observedLeafCertificateSHA256: observedLeafCertificateSHA256
-            )
-        }()
-        return URLSession(
-            configuration: .ephemeral,
-            delegate: delegate,
+            ),
             delegateQueue: nil
         )
+    }
+
+    private static func relaySessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
+        return configuration
     }
 }
 
@@ -412,8 +413,7 @@ private func withTimeout<T>(
     }
 }
 
-#if canImport(Security) && canImport(CryptoKit)
-private final class RelayTLSSessionDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+private final class RelayWebSocketSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let expectedLeafCertificateSHA256: Data?
     private let observedLeafCertificateSHA256: (@Sendable (Data) -> Void)?
 
@@ -427,9 +427,24 @@ private final class RelayTLSSessionDelegate: NSObject, URLSessionDelegate, @unch
 
     func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
+        guard expectedLeafCertificateSHA256 != nil || observedLeafCertificateSHA256 != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        #if canImport(Security) && canImport(CryptoKit)
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.cancelAuthenticationChallenge, nil)
@@ -444,6 +459,8 @@ private final class RelayTLSSessionDelegate: NSObject, URLSessionDelegate, @unch
         }
         observedLeafCertificateSHA256?(observedFingerprint)
         completionHandler(.useCredential, URLCredential(trust: trust))
+        #else
+        completionHandler(.cancelAuthenticationChallenge, nil)
+        #endif
     }
 }
-#endif

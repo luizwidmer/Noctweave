@@ -412,28 +412,28 @@ components:
         module: { const: nw.federation }
         version: { const: 1 }
         method: { const: namespace }
-        body: { $ref: "#/components/schemas/NoctwebNamespaceSnapshotRequestV1" }
+        body: { $ref: "#/components/schemas/NoctwebNamespaceSnapshotRequestV2" }
     FederationClaimRequestBinding:
       type: object
       properties:
         module: { const: nw.federation }
         version: { const: 1 }
         method: { const: claim }
-        body: { $ref: "#/components/schemas/NoctwebNamespaceClaimRequestV1" }
+        body: { $ref: "#/components/schemas/NoctwebNamespaceClaimRequestV2" }
     FederationRotateRequestBinding:
       type: object
       properties:
         module: { const: nw.federation }
         version: { const: 1 }
         method: { const: rotate }
-        body: { $ref: "#/components/schemas/NoctwebNamespaceRotationRequestV1" }
+        body: { $ref: "#/components/schemas/NoctwebNamespaceRotationRequestV2" }
     FederationReleaseRequestBinding:
       type: object
       properties:
         module: { const: nw.federation }
         version: { const: 1 }
         method: { const: release }
-        body: { $ref: "#/components/schemas/NoctwebNamespaceReleaseV1" }
+        body: { $ref: "#/components/schemas/NoctwebNamespaceReleaseV2" }
     FederationForwardRequestBinding:
       type: object
       properties:
@@ -447,7 +447,7 @@ components:
         module: { const: nw.federation-forward }
         version: { const: 1 }
         method: { const: deliver }
-        body: { $ref: "#/components/schemas/FederatedOpaqueRouteDeliveryV1" }
+        body: { $ref: "#/components/schemas/FederatedOpaqueRouteDeliveryV2" }
     FederationHostGetRequestBinding:
       type: object
       properties:
@@ -496,7 +496,7 @@ components:
         module: { const: nw.net-host }
         version: { const: 1 }
         method: { const: bind }
-        body: { $ref: "#/components/schemas/NoctweaveNetHostNameBindingRequestV1" }
+        body: { $ref: "#/components/schemas/NoctweaveNetHostNameBindingRequestV2" }
     NetHostGetRequestBinding:
       type: object
       properties:
@@ -529,42 +529,42 @@ components:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: create }
         body: { $ref: "#/components/schemas/NoctwebDataDatabaseCreateRequestBody" }
     NoctwebDataRegisterRequestBinding:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: register }
         body: { $ref: "#/components/schemas/NoctwebDataAccountRegisterRequestBody" }
     NoctwebDataPutRequestBinding:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: put }
         body: { $ref: "#/components/schemas/NoctwebDataRecordPutRequestBody" }
     NoctwebDataGetRequestBinding:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: get }
         body: { $ref: "#/components/schemas/NoctwebDataRecordGetRequestBody" }
     NoctwebDataListRequestBinding:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: list }
         body: { $ref: "#/components/schemas/NoctwebDataRecordListRequestBody" }
     NoctwebDataDeleteRequestBinding:
       type: object
       properties:
         module: { const: nw.noctweb-data }
-        version: { const: 1 }
+        version: { const: 2 }
         method: { const: delete }
         body: { $ref: "#/components/schemas/NoctwebDataRecordDeleteRequestBody" }
     RelayInfoSuccessBody:
@@ -728,14 +728,14 @@ components:
       required: [namespaceSnapshot]
       properties:
         namespaceSnapshot:
-          $ref: "#/components/schemas/NoctwebNamespaceSnapshotV1"
+          $ref: "#/components/schemas/NoctwebNamespaceSnapshotV2"
       additionalProperties: false
     NoctwebNamespaceRecordSuccessBody:
       type: object
       required: [namespaceRecord]
       properties:
         namespaceRecord:
-          $ref: "#/components/schemas/NoctwebNamespaceRecordV1"
+          $ref: "#/components/schemas/NoctwebNamespaceRecordV2"
       additionalProperties: false
     DHTRecordsSuccessBody:
       type: object
@@ -755,7 +755,7 @@ components:
       type: object
       required: [receipt]
       properties:
-        receipt: { $ref: "#/components/schemas/NoctweaveNetHostingReceipt" }
+        receipt: { $ref: "#/components/schemas/NoctweaveNetHostingReceiptV2" }
       additionalProperties: false
     NetHostObjectSuccessBody:
       type: object
@@ -775,7 +775,7 @@ components:
       required: [nameResolution]
       properties:
         nameResolution:
-          $ref: "#/components/schemas/NoctweaveNetHostNameResolutionV1"
+          $ref: "#/components/schemas/NoctweaveNetHostNameResolutionV3"
       additionalProperties: false
     FederatedNetHostNameResolutionSuccessBody:
       type: object
@@ -800,87 +800,87 @@ components:
       type: object
       required: [database]
       properties:
-        database: { $ref: "#/components/schemas/NoctwebDataDatabaseReceiptV1" }
+        database: { $ref: "#/components/schemas/NoctwebDataDatabaseReceiptV2" }
       additionalProperties: false
     NoctwebDataAccountSuccessBody:
       type: object
       required: [account]
       properties:
-        account: { $ref: "#/components/schemas/NoctwebDataAccountReceiptV1" }
+        account: { $ref: "#/components/schemas/NoctwebDataAccountReceiptV2" }
       additionalProperties: false
     NoctwebDataRecordSuccessBody:
       type: object
       required: [record]
       properties:
-        record: { $ref: "#/components/schemas/NoctwebDataRecordV1" }
+        record: { $ref: "#/components/schemas/NoctwebDataRecordV2" }
       additionalProperties: false
     NoctwebDataRecordsSuccessBody:
       type: object
       required: [records]
       properties:
-        records: { $ref: "#/components/schemas/NoctwebDataRecordListV1" }
+        records: { $ref: "#/components/schemas/NoctwebDataRecordListV2" }
       additionalProperties: false
     NoctwebDataDeleteSuccessBody:
       type: object
       required: [deletion]
       properties:
-        deletion: { $ref: "#/components/schemas/NoctwebDataDeleteReceiptV1" }
+        deletion: { $ref: "#/components/schemas/NoctwebDataDeleteReceiptV2" }
       additionalProperties: false
     NoctwebDataDatabaseCreateRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataDatabaseCreateRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataDatabaseCreateRequestV2" }
       additionalProperties: false
     NoctwebDataAccountRegisterRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataAccountRegisterRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataAccountRegisterRequestV2" }
       additionalProperties: false
     NoctwebDataRecordPutRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataRecordPutRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataRecordPutRequestV2" }
       additionalProperties: false
     NoctwebDataRecordGetRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataRecordGetRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataRecordGetRequestV2" }
       additionalProperties: false
     NoctwebDataRecordListRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataRecordListRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataRecordListRequestV2" }
       additionalProperties: false
     NoctwebDataRecordDeleteRequestBody:
       type: object
       required: [request]
       properties:
-        request: { $ref: "#/components/schemas/NoctwebDataRecordDeleteRequestV1" }
+        request: { $ref: "#/components/schemas/NoctwebDataRecordDeleteRequestV2" }
       additionalProperties: false
-    NoctwebDataOriginV1:
+    NoctwebDataOriginV2:
       type: object
       required: [version, relaySuffix, siteLabel, publisherID, publisherSigningPublicKey]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         relaySuffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
         siteLabel:
           type: string
           pattern: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
         publisherID:
           type: string
-          pattern: "^nwpub1_[0-9a-f]{64}$"
+          pattern: "^nwpub2_[0-9a-f]{96}$"
         publisherSigningPublicKey:
           type: string
           contentEncoding: base64
-          minLength: 44
-          maxLength: 44
+          minLength: 3456
+          maxLength: 3456
       additionalProperties: false
-    NoctwebDataCollectionV1:
+    NoctwebDataCollectionV2:
       type: object
       required: [name, readPolicy, writePolicy]
       properties:
@@ -894,7 +894,7 @@ components:
           type: string
           enum: [publisher, owner, owner-or-publisher]
       additionalProperties: false
-    NoctwebDataAuthorizationV1:
+    NoctwebDataAuthorizationV2:
       type: object
       required: [actorKind, actorID, nonce, expiresAt, signature]
       properties:
@@ -903,7 +903,7 @@ components:
           enum: [publisher, account]
         actorID:
           type: string
-          pattern: "^(?:nwpub1_|nwa1_)[0-9a-f]{64}$"
+          pattern: "^(?:nwpub2_|nwa2_)[0-9a-f]{96}$"
         nonce:
           type: string
           contentEncoding: base64
@@ -916,21 +916,21 @@ components:
         signature:
           type: string
           contentEncoding: base64
-          minLength: 88
-          maxLength: 4412
-          description: Ed25519 for publisher actors; ML-DSA-65 for account actors.
+          minLength: 6172
+          maxLength: 6172
+          description: ML-DSA-87 for publisher and account actors.
       additionalProperties: false
-    NoctwebDataDatabaseCreateRequestV1:
+    NoctwebDataDatabaseCreateRequestV2:
       type: object
       required: [databaseID, origin, collections, idempotencyKey, signature]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
-        origin: { $ref: "#/components/schemas/NoctwebDataOriginV1" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
+        origin: { $ref: "#/components/schemas/NoctwebDataOriginV2" }
         collections:
           type: array
           minItems: 1
           maxItems: 32
-          items: { $ref: "#/components/schemas/NoctwebDataCollectionV1" }
+          items: { $ref: "#/components/schemas/NoctwebDataCollectionV2" }
           description: Unique collection names sorted in ascending byte order.
         idempotencyKey:
           type: string
@@ -940,20 +940,20 @@ components:
         signature:
           type: string
           contentEncoding: base64
-          minLength: 88
-          maxLength: 88
+          minLength: 6172
+          maxLength: 6172
       additionalProperties: false
-    NoctwebDataAccountRegisterRequestV1:
+    NoctwebDataAccountRegisterRequestV2:
       type: object
       required: [databaseID, accountID, accountSigningPublicKey, idempotencyKey, signature]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
-        accountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
+        accountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         accountSigningPublicKey:
           type: string
           contentEncoding: base64
-          minLength: 2604
-          maxLength: 2604
+          minLength: 3456
+          maxLength: 3456
         idempotencyKey:
           type: string
           contentEncoding: base64
@@ -962,23 +962,23 @@ components:
         signature:
           type: string
           contentEncoding: base64
-          minLength: 4412
-          maxLength: 4412
+          minLength: 6172
+          maxLength: 6172
       additionalProperties: false
-    NoctwebDataRecordPutRequestV1:
+    NoctwebDataRecordPutRequestV2:
       type: object
       required: [databaseID, collection, recordID, payload, expectedRevision, idempotencyKey, authorization]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         recordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         payload:
           type: string
           contentEncoding: base64
           minLength: 4
           maxLength: 87384
-          description: Canonical NoctwebDataEncryptedPayloadV1 bytes; plaintext is rejected.
+          description: Canonical NoctwebDataEncryptedPayloadV2 bytes; plaintext is rejected.
         expectedRevision:
           type: integer
           format: uint64
@@ -988,37 +988,37 @@ components:
           contentEncoding: base64
           minLength: 44
           maxLength: 44
-        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV1" }
+        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV2" }
       additionalProperties: false
-    NoctwebDataRecordGetRequestV1:
+    NoctwebDataRecordGetRequestV2:
       type: object
       required: [databaseID, collection, recordID]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         recordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
-        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV1" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
+        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV2" }
       additionalProperties: false
-    NoctwebDataRecordListRequestV1:
+    NoctwebDataRecordListRequestV2:
       type: object
       required: [databaseID, collection, limit]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         afterRecordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         limit: { type: integer, minimum: 1, maximum: 8 }
-        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV1" }
+        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV2" }
       additionalProperties: false
-    NoctwebDataRecordDeleteRequestV1:
+    NoctwebDataRecordDeleteRequestV2:
       type: object
       required: [databaseID, collection, recordID, expectedRevision, idempotencyKey, authorization]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         recordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         expectedRevision:
           type: integer
           format: uint64
@@ -1028,56 +1028,56 @@ components:
           contentEncoding: base64
           minLength: 44
           maxLength: 44
-        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV1" }
+        authorization: { $ref: "#/components/schemas/NoctwebDataAuthorizationV2" }
       additionalProperties: false
-    NoctwebDataDatabaseReceiptV1:
+    NoctwebDataDatabaseReceiptV2:
       type: object
       required: [databaseID, created]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         created: { type: boolean }
       additionalProperties: false
-    NoctwebDataAccountReceiptV1:
+    NoctwebDataAccountReceiptV2:
       type: object
       required: [databaseID, accountID, created]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
-        accountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
+        accountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         created: { type: boolean }
       additionalProperties: false
-    NoctwebDataRecordV1:
+    NoctwebDataRecordV2:
       type: object
       required: [databaseID, collection, recordID, payload, revision, createdAt, updatedAt, provenance]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         recordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         payload:
           type: string
           contentEncoding: base64
           minLength: 4
           maxLength: 87384
-          description: Canonical NoctwebDataEncryptedPayloadV1 bytes.
+          description: Canonical NoctwebDataEncryptedPayloadV2 bytes.
         revision:
           type: integer
           format: uint64
           minimum: 1
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
-        provenance: { $ref: "#/components/schemas/NoctwebDataRecordProvenanceV1" }
+        provenance: { $ref: "#/components/schemas/NoctwebDataRecordProvenanceV2" }
       additionalProperties: false
-    NoctwebDataEncryptedPayloadV1:
+    NoctwebDataEncryptedPayloadV2:
       type: object
       required: [version, algorithm, keyID, nonce, ciphertext]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         algorithm: { type: string, const: AES-256-GCM }
         keyID:
           type: string
           contentEncoding: base64
-          minLength: 44
-          maxLength: 44
+          minLength: 64
+          maxLength: 64
         nonce:
           type: string
           contentEncoding: base64
@@ -1090,17 +1090,17 @@ components:
           maxLength: 87384
       additionalProperties: false
       description: Canonical JSON encoded into the record payload; AAD binds database, collection, record, owner, revision, and key ID.
-    NoctwebDataRecordProvenanceV1:
+    NoctwebDataRecordProvenanceV2:
       type: object
       required: [actorKind, actorID, actorSigningPublicKey, authorizationNonce, authorizationExpiresAt, idempotencyKey, expectedRevision, signature]
       properties:
         actorKind: { type: string, enum: [publisher, account] }
-        actorID: { type: string, pattern: "^(?:nwpub1_|nwa1_)[0-9a-f]{64}$" }
+        actorID: { type: string, pattern: "^(?:nwpub2_|nwa2_)[0-9a-f]{96}$" }
         actorSigningPublicKey:
           type: string
           contentEncoding: base64
-          minLength: 44
-          maxLength: 2604
+          minLength: 3456
+          maxLength: 3456
         authorizationNonce:
           type: string
           contentEncoding: base64
@@ -1116,27 +1116,27 @@ components:
         signature:
           type: string
           contentEncoding: base64
-          minLength: 88
-          maxLength: 4412
+          minLength: 6172
+          maxLength: 6172
       additionalProperties: false
-    NoctwebDataRecordListV1:
+    NoctwebDataRecordListV2:
       type: object
       required: [records]
       properties:
         records:
           type: array
-          maxItems: 100
-          items: { $ref: "#/components/schemas/NoctwebDataRecordV1" }
+          maxItems: 8
+          items: { $ref: "#/components/schemas/NoctwebDataRecordV2" }
         nextCursor: { type: string, minLength: 1, maxLength: 96 }
       additionalProperties: false
-    NoctwebDataDeleteReceiptV1:
+    NoctwebDataDeleteReceiptV2:
       type: object
       required: [databaseID, collection, recordID, deletedRevision]
       properties:
-        databaseID: { type: string, pattern: "^nwdb1_[0-9a-f]{64}$" }
+        databaseID: { type: string, pattern: "^nwdb2_[0-9a-f]{96}$" }
         collection: { type: string, minLength: 1, maxLength: 48 }
         recordID: { type: string, minLength: 1, maxLength: 96 }
-        ownerAccountID: { type: string, pattern: "^nwa1_[0-9a-f]{64}$" }
+        ownerAccountID: { type: string, pattern: "^nwa2_[0-9a-f]{96}$" }
         deletedRevision:
           type: integer
           format: uint64
@@ -1218,10 +1218,11 @@ components:
           minLength: 44
           maxLength: 44
       additionalProperties: false
-    NoctweaveNetHostingReceipt:
+    NoctweaveNetHostingReceiptV2:
       type: object
-      required: [objectID, byteCount, storedAt, expiresAt, signingPublicKey, signatureAlgorithm, signature]
+      required: [version, objectID, byteCount, storedAt, expiresAt, signingPublicKey, signatureAlgorithm, signature]
       properties:
+        version: { type: integer, const: 2 }
         objectID:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -1238,22 +1239,22 @@ components:
         signingPublicKey:
           type: string
           contentEncoding: base64
-          minLength: 44
-          maxLength: 44
+          minLength: 3456
+          maxLength: 3456
         signatureAlgorithm:
           type: string
-          const: Ed25519
+          const: ML-DSA-87
         signature:
           type: string
           contentEncoding: base64
-          minLength: 88
-          maxLength: 88
+          minLength: 6172
+          maxLength: 6172
       additionalProperties: false
     NoctweaveNetHostFetchResponse:
       type: object
       required: [receipt, payload]
       properties:
-        receipt: { $ref: "#/components/schemas/NoctweaveNetHostingReceipt" }
+        receipt: { $ref: "#/components/schemas/NoctweaveNetHostingReceiptV2" }
         payload:
           type: string
           contentEncoding: base64
@@ -1283,29 +1284,26 @@ components:
         released:
           type: boolean
       additionalProperties: false
-    RelayIdentityIDV1:
-      type: object
-      required: [rawValue]
-      properties:
-        rawValue:
-          type: string
-          pattern: "^nwr1[0-9a-f]{64}$"
-      additionalProperties: false
+    RelayIdentityIDV2:
+      type: string
+      pattern: "^nwr2[0-9a-f]{96}$"
     NoctwebRelaySuffixV1:
       type: string
       pattern: "^\\.[a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?$"
-    RelayIdentityClaimV1:
+    RelayIdentityClaimV2:
       type: object
       required:
         [version, relayID, signingPublicKey, sequence, relayKind,
          federationMode, federationName, advertisedEndpoints, noctwebSuffix,
          hostSigningPublicKey, capabilityDigest, issuedAt, expiresAt]
       properties:
-        version: { type: integer, const: 1 }
-        relayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        version: { type: integer, const: 2 }
+        relayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         signingPublicKey:
           type: string
           contentEncoding: base64
+          minLength: 3456
+          maxLength: 3456
         sequence:
           type: integer
           minimum: 0
@@ -1332,32 +1330,39 @@ components:
         hostSigningPublicKey:
           type: [string, "null"]
           contentEncoding: base64
+          minLength: 3456
+          maxLength: 3456
+          description: Independent ML-DSA-87 hosting receipt public key, when supported.
         capabilityDigest:
           type: string
           contentEncoding: base64
+          minLength: 64
+          maxLength: 64
         issuedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
       additionalProperties: false
-    SignedRelayIdentityClaimV1:
+    SignedRelayIdentityClaimV2:
       type: object
       required: [claim, signatureAlgorithm, signature]
       properties:
-        claim: { $ref: "#/components/schemas/RelayIdentityClaimV1" }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
+        claim: { $ref: "#/components/schemas/RelayIdentityClaimV2" }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
         signature:
           type: string
           contentEncoding: base64
+          minLength: 6172
+          maxLength: 6172
       additionalProperties: false
-    RelayIdentityRotationV1:
+    RelayIdentityRotationV2:
       type: object
       required:
         [version, oldRelayID, newRelayID, oldSigningPublicKey,
          newSigningPublicKey, sequence, issuedAt, oldKeySignature,
          newKeySignature]
       properties:
-        version: { type: integer, const: 1 }
-        oldRelayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
-        newRelayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        version: { type: integer, const: 2 }
+        oldRelayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
+        newRelayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         oldSigningPublicKey: { type: string, contentEncoding: base64 }
         newSigningPublicKey: { type: string, contentEncoding: base64 }
         sequence:
@@ -1368,11 +1373,11 @@ components:
         oldKeySignature: { type: string, contentEncoding: base64 }
         newKeySignature: { type: string, contentEncoding: base64 }
       additionalProperties: false
-    NoctwebNamespaceSnapshotRequestV1:
+    NoctwebNamespaceSnapshotRequestV2:
       type: object
       required: [version, federationMode, federationName]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         federationMode:
           type: string
           enum: [solo, manual, curated, open]
@@ -1380,46 +1385,46 @@ components:
           type: [string, "null"]
           maxLength: 1024
       additionalProperties: false
-    NoctwebNamespaceClaimRequestV1:
+    NoctwebNamespaceClaimRequestV2:
       type: object
       required: [identity]
       properties:
         identity:
-          $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+          $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
       additionalProperties: false
-    NoctwebNamespaceRotationRequestV1:
+    NoctwebNamespaceRotationRequestV2:
       type: object
       required: [rotation, newIdentity]
       properties:
-        rotation: { $ref: "#/components/schemas/RelayIdentityRotationV1" }
+        rotation: { $ref: "#/components/schemas/RelayIdentityRotationV2" }
         newIdentity:
-          $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+          $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
       additionalProperties: false
-    NoctwebNamespaceReleaseV1:
+    NoctwebNamespaceReleaseV2:
       type: object
       required:
         [version, suffix, ownerRelayID, sequence, issuedAt,
          signatureAlgorithm, signature]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         suffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
-        ownerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        ownerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         sequence:
           type: integer
           minimum: 1
           maximum: 9007199254740991
         issuedAt: { type: string, format: date-time }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
-        signature: { type: string, contentEncoding: base64 }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
-    NoctwebNamespaceRecordV1:
+    NoctwebNamespaceRecordV2:
       type: object
       required:
         [suffix, ownerRelayID, ownerSigningPublicKey, ownershipSequence,
          status, assignedAt, updatedAt, activeIdentityClaim]
       properties:
         suffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
-        ownerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        ownerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         ownerSigningPublicKey: { type: string, contentEncoding: base64 }
         ownershipSequence:
           type: integer
@@ -1432,16 +1437,16 @@ components:
         updatedAt: { type: string, format: date-time }
         activeIdentityClaim:
           oneOf:
-            - $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+            - $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
             - type: "null"
       additionalProperties: false
-    NoctwebNamespaceSnapshotPayloadV1:
+    NoctwebNamespaceSnapshotPayloadV2:
       type: object
       required:
         [version, federationMode, federationName, epoch,
          previousSnapshotDigest, records, recordsDigest, issuedAt, validUntil]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         federationMode:
           type: string
           enum: [solo, manual, curated, open]
@@ -1453,80 +1458,83 @@ components:
         previousSnapshotDigest:
           type: [string, "null"]
           contentEncoding: base64
+          minLength: 64
+          maxLength: 64
         records:
           type: array
           maxItems: 4096
           uniqueItems: true
-          items: { $ref: "#/components/schemas/NoctwebNamespaceRecordV1" }
-        recordsDigest: { type: string, contentEncoding: base64 }
+          items: { $ref: "#/components/schemas/NoctwebNamespaceRecordV2" }
+        recordsDigest: { type: string, contentEncoding: base64, minLength: 64, maxLength: 64 }
         issuedAt: { type: string, format: date-time }
         validUntil: { type: string, format: date-time }
       additionalProperties: false
-    NoctwebNamespaceSnapshotSignatureV1:
+    NoctwebNamespaceSnapshotSignatureV2:
       type: object
       required:
         [signerRelayID, signerPublicKey, signatureAlgorithm, signature]
       properties:
-        signerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        signerRelayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         signerPublicKey: { type: string, contentEncoding: base64 }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
-        signature: { type: string, contentEncoding: base64 }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
-    NoctwebNamespaceSnapshotV1:
+    NoctwebNamespaceSnapshotV2:
       type: object
       required: [payload, signatures]
       properties:
         payload:
-          $ref: "#/components/schemas/NoctwebNamespaceSnapshotPayloadV1"
+          $ref: "#/components/schemas/NoctwebNamespaceSnapshotPayloadV2"
         signatures:
           type: array
           minItems: 1
           maxItems: 64
           uniqueItems: true
           items:
-            $ref: "#/components/schemas/NoctwebNamespaceSnapshotSignatureV1"
+            $ref: "#/components/schemas/NoctwebNamespaceSnapshotSignatureV2"
       additionalProperties: false
     FederatedOpaqueRouteForwardRequestV1:
       type: object
       required: [destinationRelayID, destination, append]
       properties:
         destinationRelayID:
-          $ref: "#/components/schemas/RelayIdentityIDV1"
+          $ref: "#/components/schemas/RelayIdentityIDV2"
         destination: { $ref: "#/components/schemas/RelayEndpoint" }
         append:
           $ref: "#/components/schemas/OpaqueRouteAppendSubmissionV2"
       additionalProperties: false
-    FederatedOpaqueRouteDeliveryV1:
+    FederatedOpaqueRouteDeliveryV2:
       type: object
       required:
         [version, deliveryID, sourceIdentity, destinationRelayID, append,
          issuedAt, expiresAt, signatureAlgorithm, signature]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         deliveryID: { type: string, format: uuid }
         sourceIdentity:
-          $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+          $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
         destinationRelayID:
-          $ref: "#/components/schemas/RelayIdentityIDV1"
+          $ref: "#/components/schemas/RelayIdentityIDV2"
         append:
           $ref: "#/components/schemas/OpaqueRouteAppendSubmissionV2"
         issuedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
-        signature: { type: string, contentEncoding: base64 }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
-    NoctweaveNetHostNameBindingRequestV1:
+    NoctweaveNetHostNameBindingRequestV2:
       type: object
       required:
         [version, relaySuffix, siteLabel, objectID, publisherID, headID,
-         revision, previousObjectID, idempotencyKey]
+         revision, previousObjectID, idempotencyKey, publisherSigningPublicKey,
+         hostSigningKeyDigest, signatureAlgorithm, signature]
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         relaySuffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
         siteLabel: { type: string, minLength: 1, maxLength: 63 }
         objectID: { type: string, pattern: "^[0-9a-f]{64}$" }
-        publisherID: { type: string, minLength: 1, maxLength: 256 }
-        headID: { type: [string, "null"], maxLength: 256 }
+        publisherID: { type: string, pattern: "^nwpub2_[0-9a-f]{96}$" }
+        headID: { type: string, pattern: "^sha384:[0-9a-f]{96}$" }
         revision:
           type: integer
           minimum: 1
@@ -1534,7 +1542,16 @@ components:
         previousObjectID:
           type: [string, "null"]
           pattern: "^[0-9a-f]{64}$"
-        idempotencyKey: { type: string, contentEncoding: base64 }
+        idempotencyKey: { type: string, contentEncoding: base64, minLength: 44, maxLength: 44 }
+        publisherSigningPublicKey: { type: string, contentEncoding: base64, minLength: 3456, maxLength: 3456 }
+        hostSigningKeyDigest:
+          type: string
+          contentEncoding: base64
+          minLength: 64
+          maxLength: 64
+          description: SHA-384 of the target relay's raw hosting receipt public key.
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
     NoctweaveNetHostNameRequestV1:
       type: object
@@ -1544,34 +1561,34 @@ components:
         relaySuffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
         siteLabel: { type: string, minLength: 1, maxLength: 63 }
       additionalProperties: false
-    NoctweaveNetHostNameResolutionV1:
+    NoctweaveNetHostNameResolutionV3:
       type: object
       required:
         [version, relayID, relaySuffix, siteLabel, objectID, publisherID,
          headID, revision, updatedAt, expiresAt, signatureAlgorithm, signature]
       properties:
-        version: { type: integer, const: 1 }
-        relayID: { $ref: "#/components/schemas/RelayIdentityIDV1" }
+        version: { type: integer, const: 3 }
+        relayID: { $ref: "#/components/schemas/RelayIdentityIDV2" }
         relaySuffix: { $ref: "#/components/schemas/NoctwebRelaySuffixV1" }
         siteLabel: { type: string, minLength: 1, maxLength: 63 }
         objectID: { type: string, pattern: "^[0-9a-f]{64}$" }
-        publisherID: { type: string, minLength: 1, maxLength: 256 }
-        headID: { type: [string, "null"], maxLength: 256 }
+        publisherID: { type: string, pattern: "^nwpub2_[0-9a-f]{96}$" }
+        headID: { type: string, pattern: "^sha384:[0-9a-f]{96}$" }
         revision:
           type: integer
           minimum: 1
           maximum: 9007199254740991
         updatedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
-        signature: { type: string, contentEncoding: base64 }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
     FederatedNetHostReadRequestV1:
       type: object
       required: [destinationRelayID, destination, request]
       properties:
         destinationRelayID:
-          $ref: "#/components/schemas/RelayIdentityIDV1"
+          $ref: "#/components/schemas/RelayIdentityIDV2"
         destination: { $ref: "#/components/schemas/RelayEndpoint" }
         request:
           $ref: "#/components/schemas/NoctweaveNetHostObjectRequest"
@@ -1581,7 +1598,7 @@ components:
       required: [destinationIdentity, object]
       properties:
         destinationIdentity:
-          $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+          $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
         object:
           $ref: "#/components/schemas/NoctweaveNetHostFetchResponse"
       additionalProperties: false
@@ -1590,7 +1607,7 @@ components:
       required: [destinationRelayID, destination, request]
       properties:
         destinationRelayID:
-          $ref: "#/components/schemas/RelayIdentityIDV1"
+          $ref: "#/components/schemas/RelayIdentityIDV2"
         destination: { $ref: "#/components/schemas/RelayEndpoint" }
         request:
           $ref: "#/components/schemas/NoctweaveNetHostNameRequestV1"
@@ -1600,9 +1617,9 @@ components:
       required: [destinationIdentity, resolution]
       properties:
         destinationIdentity:
-          $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+          $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
         resolution:
-          $ref: "#/components/schemas/NoctweaveNetHostNameResolutionV1"
+          $ref: "#/components/schemas/NoctweaveNetHostNameResolutionV3"
       additionalProperties: false
     OpaqueRouteOpaque32V2:
       type: object
@@ -2315,8 +2332,8 @@ components:
         directorySigningPublicKey:
           type: [string, "null"]
           contentEncoding: base64
-          minLength: 2604
-          maxLength: 2604
+          minLength: 3456
+          maxLength: 3456
           description: Base64-encoded current ML-DSA-65 public key when present.
       additionalProperties: false
     HiddenRetrievalPIRReplica:
@@ -2652,9 +2669,9 @@ components:
         Timestamps use canonical whole-second UTC encoding. validUntil MUST be
         later than issuedAt and no more than maxStalenessSeconds after it.
         Canonical relay endpoints in nodes MUST be unique. signatureAlgorithm
-        and signature are either both null or a complete ML-DSA-65 signature.
+        and signature are either both null or a complete ML-DSA-87 signature.
       properties:
-        version: { type: integer, const: 1 }
+        version: { type: integer, const: 2 }
         mode: { type: string, enum: [solo, manual, curated, open] }
         federationName:
           type: [string, "null"]
@@ -2670,51 +2687,51 @@ components:
           items: { $ref: "#/components/schemas/FederationNodeRecord" }
         signatureAlgorithm:
           type: [string, "null"]
-          enum: [ML-DSA-65, null]
+          enum: [ML-DSA-87, null]
         signature:
           type: [string, "null"]
           contentEncoding: base64
-          minLength: 4412
-          maxLength: 4412
+          minLength: 6172
+          maxLength: 6172
       oneOf:
         - properties:
             signatureAlgorithm: { type: "null" }
             signature: { type: "null" }
         - properties:
-            signatureAlgorithm: { const: ML-DSA-65 }
+            signatureAlgorithm: { const: ML-DSA-87 }
             signature:
               type: string
               contentEncoding: base64
-              minLength: 4412
-              maxLength: 4412
+              minLength: 6172
+              maxLength: 6172
       additionalProperties: false
     OpenFederationDHTRecord:
       type: object
       required: [version, namespace, relayIdentityDigest, endpoint, issuedAt, expiresAt, relaySigningPublicKey, signatureAlgorithm, signature]
       properties:
-        version: { type: integer, const: 1 }
-        namespace: { type: string }
-        relayIdentityDigest: { type: string }
+        version: { type: integer, const: 2 }
+        namespace: { type: string, pattern: "^noctweave-open-v2:[0-9a-f]{96}$" }
+        relayIdentityDigest: { type: string, pattern: "^[0-9a-f]{96}$" }
         endpoint: { $ref: "#/components/schemas/RelayEndpoint" }
         federationName: { type: string }
         issuedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
-        relaySigningPublicKey: { type: string, contentEncoding: base64 }
-        signatureAlgorithm: { type: string, const: ML-DSA-65 }
-        signature: { type: string, contentEncoding: base64 }
+        relaySigningPublicKey: { type: string, contentEncoding: base64, minLength: 3456, maxLength: 3456 }
+        signatureAlgorithm: { type: string, const: ML-DSA-87 }
+        signature: { type: string, contentEncoding: base64, minLength: 6172, maxLength: 6172 }
       additionalProperties: false
     PublishOpenFederationDHTRecordRequest:
       type: object
       required: [namespace, record]
       properties:
-        namespace: { type: string }
+        namespace: { type: string, pattern: "^noctweave-open-v2:[0-9a-f]{96}$" }
         record: { $ref: "#/components/schemas/OpenFederationDHTRecord" }
       additionalProperties: false
     ListOpenFederationDHTRecordsRequest:
       type: object
       required: [namespace, limit]
       properties:
-        namespace: { type: string }
+        namespace: { type: string, pattern: "^noctweave-open-v2:[0-9a-f]{96}$" }
         limit:
           type: [integer, "null"]
           minimum: 1
@@ -2865,8 +2882,8 @@ components:
         federationDirectoryPublicKey:
           type: [string, "null"]
           contentEncoding: base64
-          minLength: 2604
-          maxLength: 2604
+          minLength: 3456
+          maxLength: 3456
           description: Base64-encoded current ML-DSA-65 public key when present.
         knownOpenPeers:
           oneOf:
@@ -2882,7 +2899,7 @@ components:
             - type: "null"
         relayIdentity:
           oneOf:
-            - $ref: "#/components/schemas/SignedRelayIdentityClaimV1"
+            - $ref: "#/components/schemas/SignedRelayIdentityClaimV2"
             - type: "null"
         advertisedAt:
           type: string

@@ -1,0 +1,25 @@
+{
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://:443 {
+	tls {
+		noctweave_cnsa2
+	}
+}
+
+{$RELAY_DOMAIN}:443 {
+	tls {$RELAY_TLS_CERT_FILE} {$RELAY_TLS_KEY_FILE} {
+		noctweave_cnsa2
+	}
+	@relay path /relay
+	handle @relay {
+		reverse_proxy {$RELAY_HTTP_UPSTREAM}
+	}
+	handle {
+		respond "Noctweave Relay is online. Use HTTPS or WSS on /relay." 200
+	}
+}

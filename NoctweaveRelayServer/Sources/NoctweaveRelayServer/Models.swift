@@ -873,7 +873,7 @@ struct RelayInfo: Codable, Equatable {
     let federationDirectoryPublicKey: Data?
     let knownOpenPeers: [RelayEndpoint]?
     let openFederationDiscovery: OpenFederationDiscoverySupport?
-    let relayIdentity: SignedRelayIdentityClaimV1?
+    let relayIdentity: SignedRelayIdentityClaimV2?
     let advertisedAt: Date
 
     init(
@@ -906,7 +906,7 @@ struct RelayInfo: Codable, Equatable {
         federationDirectoryPublicKey: Data? = nil,
         knownOpenPeers: [RelayEndpoint]? = nil,
         openFederationDiscovery: OpenFederationDiscoverySupport? = nil,
-        relayIdentity: SignedRelayIdentityClaimV1? = nil,
+        relayIdentity: SignedRelayIdentityClaimV2? = nil,
         advertisedAt: Date = Date()
     ) {
         self.kind = kind
@@ -1005,7 +1005,7 @@ struct RelayInfo: Codable, Equatable {
             return false
         }
         if let federationDirectoryPublicKey,
-           federationDirectoryPublicKey.count != OQSSignatureVerifier.mlDSA65PublicKeyBytes {
+           federationDirectoryPublicKey.count != FederationDirectorySignature.publicKeyBytes {
             return false
         }
         if let knownOpenPeers,
@@ -1023,7 +1023,7 @@ struct RelayInfo: Codable, Equatable {
               relayIdentity.claim.federationMode == federation.mode,
               relayIdentity.claim.federationName == federation.name,
               relayIdentity.claim.capabilityDigest
-                == (try? RelayIdentityClaimV1.capabilityDigest(
+                == (try? RelayIdentityClaimV2.capabilityDigest(
                     for: protocolCapabilities
                 )) else {
             return false
@@ -1031,7 +1031,7 @@ struct RelayInfo: Codable, Equatable {
         return true
     }
 
-    var authenticatedRelayID: RelayIdentityIDV1? {
+    var authenticatedRelayID: RelayIdentityIDV2? {
         guard let relayIdentity,
               (try? relayIdentity.verifyThrowing(at: advertisedAt)) == true else {
             return nil
@@ -1045,21 +1045,21 @@ struct RelayInfo: Codable, Equatable {
     }
 
     func authenticated(
-        by keyMaterial: RelayIdentityKeyMaterialV1,
+        by keyMaterial: RelayIdentityKeyMaterialV2,
         sequence: Int,
         advertisedEndpoints: [RelayEndpoint],
         noctwebSuffix: NoctwebRelaySuffixV1?,
         hostSigningPublicKey: Data? = nil,
         lifetime: TimeInterval = 24 * 60 * 60,
-        precomputedIdentity: SignedRelayIdentityClaimV1? = nil
+        precomputedIdentity: SignedRelayIdentityClaimV2? = nil
     ) throws -> RelayInfo {
         guard let protocolCapabilities else {
             throw RelayIdentityError.invalidPayload
         }
-        let capabilityDigest = try RelayIdentityClaimV1.capabilityDigest(
+        let capabilityDigest = try RelayIdentityClaimV2.capabilityDigest(
             for: protocolCapabilities
         )
-        let identity: SignedRelayIdentityClaimV1
+        let identity: SignedRelayIdentityClaimV2
         if let precomputedIdentity {
             guard try precomputedIdentity.verifyThrowing(
                 at: advertisedAt
@@ -1252,7 +1252,7 @@ struct RelayInfo: Codable, Equatable {
             forKey: .openFederationDiscovery
         )
         relayIdentity = try values.decodeIfPresent(
-            SignedRelayIdentityClaimV1.self,
+            SignedRelayIdentityClaimV2.self,
             forKey: .relayIdentity
         )
         advertisedAt = try values.decode(Date.self, forKey: .advertisedAt)
@@ -1481,8 +1481,10 @@ struct RelayConfiguration: Codable, Equatable {
         self.openFederationDHTMaxRecords = min(max(1, openFederationDHTMaxRecords), 256)
         self.openFederationDHTMaxRecordsPerHost = min(max(1, openFederationDHTMaxRecordsPerHost), 16)
         self.openFederationDHTMaxQueryRecords = min(max(1, openFederationDHTMaxQueryRecords), 512)
-        self.coordinatorDirectorySigningPrivateKey = coordinatorDirectorySigningPrivateKey.flatMap {
-            $0.count <= 16_384 ? $0 : nil
+        self.coordinatorDirectorySigningPrivateKey = coordinatorDirectorySigningPrivateKey.flatMap { key in
+            // An invalid coordinator key must stay distinct from an absent key.
+            if key.count > 16_384 { return kind == .coordinator ? Data() : nil }
+            return key
         }
         self.curatedStrictPolicyEnabled = curatedStrictPolicyEnabled
         self.curatedCoordinatorQuorum = min(max(1, curatedCoordinatorQuorum), 16)
@@ -1836,7 +1838,7 @@ struct RelayEndpoint: Codable, Equatable, Hashable {
             && port > 0
             && (tlsCertificateFingerprintSHA256.map { $0.count == 32 } ?? true)
             && (directorySigningPublicKey.map {
-                $0.count == OQSSignatureVerifier.mlDSA65PublicKeyBytes
+                $0.count == FederationDirectorySignature.publicKeyBytes
             } ?? true)
     }
 }
@@ -2792,7 +2794,7 @@ struct FederationDirectorySnapshot: Codable, Equatable {
     }
 
     init(
-        version: Int = 1,
+        version: Int = FederationDirectorySignature.version,
         mode: FederationMode,
         federationName: String?,
         issuedAt: Date,
@@ -2851,7 +2853,7 @@ struct FederationDirectorySnapshot: Codable, Equatable {
     }
 
     var isStructurallyValid: Bool {
-        guard version == 1,
+        guard version == FederationDirectorySignature.version,
               federationName.map({
                   isBoundedModelText($0, maximumUTF8Bytes: 1_024)
               }) ?? true,
@@ -2870,7 +2872,7 @@ struct FederationDirectorySnapshot: Codable, Equatable {
         case (nil, nil):
             return true
         case (FederationDirectorySignature.algorithm?, let signature?):
-            return signature.count == OQSSignatureVerifier.mlDSA65SignatureBytes
+            return signature.count == FederationDirectorySignature.signatureBytes
         default:
             return false
         }

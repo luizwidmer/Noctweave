@@ -3,6 +3,7 @@ import Foundation
 
 public enum HeadlessMessagingClientError: Error, Equatable {
     case invalidState
+    case legacyDirectProfileRetired
     case relationshipNotFound
     case relayRejected
     case invalidRelayResponse
@@ -282,8 +283,8 @@ public struct HeadlessGroupTransportResumeResultV2: Codable, Equatable {
 }
 
 /// Public headless client for the clean 1.0 architecture. A persona is local
-/// organization only; all cryptographic state and delivery authority is scoped
-/// to a `PairwiseRelationshipV2`.
+/// organization only. Active group cryptographic state and delivery authority
+/// are group-scoped. Legacy Direct relationships are available as local history.
 public actor HeadlessMessagingClient {
     /// Routes are replaced, not renewed. Starting thirty minutes before the
     /// six-hour lease expires leaves time for signed make-before-break route
@@ -292,6 +293,7 @@ public actor HeadlessMessagingClient {
 
     private var state: ClientState
     private let stateStore: ClientStateStore
+    private let legacyDirectFixtureEnabled: Bool
     private let personaScopeIssuer = UUID()
     private var activeDeliveryIntentIDs = Set<UUID>()
     private var activeBlobIntentIDs = Set<UUID>()
@@ -311,11 +313,36 @@ public actor HeadlessMessagingClient {
         stateStore: ClientStateStore,
         initialState: ClientState
     ) throws {
+        try self.init(
+            stateStore: stateStore,
+            initialState: initialState,
+            legacyDirectFixtureEnabled: false
+        )
+    }
+
+    /// Lets tests exercise exact historical Direct fixtures.
+    init(
+        legacyDirectFixtureStateStore stateStore: ClientStateStore,
+        initialState: ClientState
+    ) throws {
+        try self.init(
+            stateStore: stateStore,
+            initialState: initialState,
+            legacyDirectFixtureEnabled: true
+        )
+    }
+
+    private init(
+        stateStore: ClientStateStore,
+        initialState: ClientState,
+        legacyDirectFixtureEnabled: Bool
+    ) throws {
         guard try initialState.isStructurallyValidThrowing else {
             throw HeadlessMessagingClientError.invalidState
         }
         self.stateStore = stateStore
         self.state = initialState
+        self.legacyDirectFixtureEnabled = legacyDirectFixtureEnabled
     }
 
     public static func open(
@@ -610,7 +637,8 @@ public actor HeadlessMessagingClient {
         _ record: GroupRuntimeRecord,
         personaScope: LocalPersonaScopeToken
     ) async throws {
-        guard try record.isStructurallyValidThrowing else {
+        guard record.signedState.selection == .currentExperimental,
+              try record.isStructurallyValidThrowing else {
             throw HeadlessMessagingClientError.invalidState
         }
         try await withStateSaveLock {
@@ -636,7 +664,7 @@ public actor HeadlessMessagingClient {
         let originatingPersonaID = state.activePersonaID
         guard let record = state.activePersona.groupRuntimes.first(where: {
             $0.groupId == groupID
-        }) else {
+        }), record.signedState.selection == .currentExperimental else {
             throw HeadlessMessagingClientError.invalidState
         }
         let persistence = HeadlessGroupRuntimePersistence(
@@ -1965,6 +1993,7 @@ public actor HeadlessMessagingClient {
         eventID: UUID,
         at date: Date = Date()
     ) throws -> ContactPairingInvitationV2 {
+        try requireLegacyDirectFixture()
         let relationship = try relationship(relationshipID)
         guard relationship.localPolicy.consent == .accepted,
               relationship.continuityPolicy.allowsReceiving,
@@ -1996,7 +2025,8 @@ public actor HeadlessMessagingClient {
         ),
         createdAt: Date = Date()
     ) throws -> PendingContactParticipantV2 {
-        try PendingContactParticipantV2.prepare(
+        try requireLegacyDirectFixture()
+        return try PendingContactParticipantV2.prepare(
             relationshipPseudonym: relationshipPseudonym,
             relay: relay,
             policy: policy,
@@ -2007,6 +2037,7 @@ public actor HeadlessMessagingClient {
     public func activateContactParticipant(
         _ pending: PendingContactParticipantV2
     ) async throws -> PreparedContactParticipantV2 {
+        try requireLegacyDirectFixture()
         let response = try await relayClient(for: pending.relay).send(
             .createOpaqueRouteV2(
                 CreateOpaqueRouteRelayRequestV2(
@@ -2028,6 +2059,7 @@ public actor HeadlessMessagingClient {
         _ participant: PreparedContactParticipantV2,
         at date: Date = Date()
     ) async throws {
+        try requireLegacyDirectFixture()
         guard try participant.isStructurallyValidThrowing else {
             throw HeadlessMessagingClientError.invalidState
         }
@@ -2060,7 +2092,8 @@ public actor HeadlessMessagingClient {
         pending: PendingRendezvousOfferV2,
         invitation: ContactPairingInvitationV2
     ) {
-        try ContactPairingHandshakeV2.makeOffer(
+        try requireLegacyDirectFixture()
+        return try ContactPairingHandshakeV2.makeOffer(
             createdAt: createdAt,
             expiresAt: expiresAt
         )
@@ -2821,6 +2854,7 @@ public actor HeadlessMessagingClient {
         guard date.timeIntervalSince1970.isFinite else {
             throw HeadlessMessagingClientError.invalidState
         }
+        guard legacyDirectFixtureEnabled else { return [] }
         let relationshipIDs = state.activePersona.relationships.map(\.id)
         var reports: [HeadlessRelationshipMaintenanceReportV2] = []
         reports.reserveCapacity(relationshipIDs.count)
@@ -4430,11 +4464,14 @@ public actor HeadlessMessagingClient {
         )
         try await withStateSaveLock {
             var candidate = state
+            let retiredPersonaID = candidate.activePersonaID
             guard let index = candidate.personas.firstIndex(where: {
-                $0.id == candidate.activePersonaID
+                $0.id == retiredPersonaID
             }) else {
                 throw HeadlessMessagingClientError.invalidState
             }
+            try candidate.setPreferredRelayPreference(nil, forPersonaID: retiredPersonaID)
+            candidate.directV5MessagingState.removeSessions(ownedBy: retiredPersonaID)
             candidate.personas[index] = replacement
             candidate.activePersonaID = replacement.id
             try await stateStore.save(candidate, replacing: state)
@@ -5028,11 +5065,7 @@ public actor HeadlessMessagingClient {
             throw HeadlessMessagingClientError.invalidRelayResponse
         }
         let batchReceivedAt = Date()
-        if let gap = opaqueRouteGap(
-            in: batch,
-            relativeTo: route,
-            detectedAt: batchReceivedAt
-        ) {
+        if let gap = batch.gap(relativeTo: route, detectedAt: batchReceivedAt) {
             relationship.localReceiveRoutes[routeIndex].gapState = gap
             // A terminal cursor gap makes incomplete fragments unreachable.
             // Drop only partial plaintext; retain bounded terminal replay
@@ -5341,7 +5374,7 @@ public actor HeadlessMessagingClient {
                 return .invalidControl
             case .conflictingEnvelope, .unsupportedContentType:
                 return .invalidEnvelope
-            case .invalidState, .relationshipNotFound, .relayRejected,
+            case .invalidState, .legacyDirectProfileRetired, .relationshipNotFound, .relayRejected,
                     .invalidRelayResponse, .noUsableRoute, .incompleteBundle,
                     .continuityNotAllowed, .routeGapDetected,
                     .relationshipConsentRequired, .relationshipBlocked,
@@ -5375,36 +5408,6 @@ public actor HeadlessMessagingClient {
         }
     }
 
-    private func opaqueRouteGap(
-        in batch: OpaqueRouteSyncResponseV2,
-        relativeTo route: LocalOpaqueReceiveRouteV2,
-        detectedAt: Date
-    ) -> OpaqueRouteGapStateV2? {
-        let reason: OpaqueRouteGapReasonV2?
-        if batch.retentionFloorSequence > route.committedSequence {
-            reason = .retentionExpired
-        } else if batch.startsAfterSequence < route.committedSequence
-            || batch.nextSequence < route.committedSequence {
-            reason = .cursorRegression
-        } else if batch.startsAfterSequence != route.committedSequence {
-            reason = .sequenceDiscontinuity
-        } else if batch.startsAfterRecordDigest != route.committedRecordDigest
-            || !batch.isStructurallyValid {
-            reason = .digestChainBreak
-        } else {
-            reason = nil
-        }
-        return reason.map {
-            OpaqueRouteGapStateV2(
-                reason: $0,
-                expectedSequence: route.committedSequence,
-                observedSequence: batch.startsAfterSequence,
-                retentionFloorSequence: batch.retentionFloorSequence,
-                detectedAt: detectedAt
-            )
-        }
-    }
-
     func processInboundBundle(
         _ bundle: OpaqueRouteReassembledBundleV2,
         sourceRouteID: OpaqueReceiveRouteIDV2,
@@ -5412,6 +5415,7 @@ public actor HeadlessMessagingClient {
         receivedAt: Date,
         relationship: inout PairwiseRelationshipV2
     ) throws -> ConversationEvent? {
+        try requireLegacyDirectFixture()
         guard receivedAt.timeIntervalSince1970.isFinite else {
             throw HeadlessMessagingClientError.invalidState
         }
@@ -5963,10 +5967,17 @@ public actor HeadlessMessagingClient {
         )
     }
 
+    private func requireLegacyDirectFixture() throws {
+        guard legacyDirectFixtureEnabled else {
+            throw HeadlessMessagingClientError.legacyDirectProfileRetired
+        }
+    }
+
     private func withRelationshipTransaction<T>(
         _ relationshipID: UUID,
         operation: () async throws -> T
-    ) async rethrows -> T {
+    ) async throws -> T {
+        try requireLegacyDirectFixture()
         if HeadlessTransactionContext.relationshipIDs.contains(relationshipID) {
             return try await operation()
         }
@@ -6075,7 +6086,7 @@ public actor HeadlessMessagingClient {
     ) throws -> PendingGroupAdmissionV2 {
         guard let admission = state.activePersona.pendingGroupAdmissions.first(where: {
             $0.id == admissionID
-        }) else {
+        }), admission.admission.selection == .currentExperimental else {
             throw HeadlessMessagingClientError.groupAdmissionNotFound
         }
         return admission
@@ -6105,6 +6116,8 @@ public actor HeadlessMessagingClient {
     ) async throws {
         guard admission.id == expected.id,
               admission.groupID == expected.groupID,
+              admission.admission.selection == .currentExperimental,
+              admission.admission.selection == expected.admission.selection,
               try admission.isStructurallyValidThrowing else {
             throw HeadlessMessagingClientError.invalidState
         }
@@ -6485,6 +6498,10 @@ public actor HeadlessMessagingClient {
         expectedCurrentRecord: GroupRuntimeRecord,
         originatingPersonaID: UUID
     ) async throws {
+        guard record.signedState.selection == .currentExperimental,
+              expectedCurrentRecord.signedState.selection == record.signedState.selection else {
+            throw HeadlessMessagingClientError.invalidState
+        }
         try await withStateSaveLock {
             guard state.activePersonaID == originatingPersonaID else {
                 throw HeadlessMessagingClientError.invalidState
@@ -6522,7 +6539,8 @@ public actor HeadlessMessagingClient {
 private func requiredAdmissionDigest(
     _ admission: GroupCredentialAdmissionV2
 ) throws -> Data {
-    guard let digest = admission.digest, digest.count == SHA256.byteCount else {
+    guard admission.selection == .currentExperimental,
+          let digest = admission.digest else {
         throw HeadlessMessagingClientError.invalidControl
     }
     return digest
@@ -6540,8 +6558,8 @@ private func makeHeadlessGroupGenesisRecordV2(
         throw HeadlessMessagingClientError.invalidState
     }
     let memberHandle = GroupScopedMemberHandleV2.generate()
-    let signingKey = try SigningKeyPair.generate()
-    let agreementKey = try AgreementKeyPair.generate()
+    let signingKey = try GroupSigningKeyPairV2.generate()
+    let agreementKey = try GroupAgreementKeyPairV2.generate()
     let admission = try GroupCredentialAdmissionV2.create(
         groupId: groupID,
         memberHandle: memberHandle,

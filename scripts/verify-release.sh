@@ -58,6 +58,56 @@ if 'strip --strip-unneeded .build/release/NoctweaveRelayServer' not in text:
     raise SystemExit("Docker relay binary must be stripped for release")
 PY
 
+echo "Checking the Noctweb publisher's pinned liboqs WASM assets..."
+python3 - "$RELAY_DIR" "$LIBOQS_VERSION" "$LIBOQS_COMMIT" \
+  "${NOCTWEAVE_JS_PACKAGE_PATH:-$ROOT_DIR/NoctweaveJS}" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+import sys
+
+relay_path, version, commit, sdk_path = sys.argv[1:]
+relay = pathlib.Path(relay_path)
+assets = relay / "Sources/NoctweaveRelayServer/Resources/NoctwebOQS"
+sdk = pathlib.Path(sdk_path)
+provenance = json.loads((assets / "provenance.json").read_text(encoding="utf-8"))
+if provenance["liboqsVersion"] != version or provenance["liboqsCommit"] != commit:
+    raise SystemExit("The publisher WASM liboqs source pin must match the release pin")
+expected_assets = {"noctweave_oqs.js", "noctweave_oqs.wasm"}
+if set(provenance["sha256"]) != expected_assets:
+    raise SystemExit("The publisher WASM manifest must pin the loader and binary")
+for name in sorted(expected_assets):
+    actual = (assets / name).read_bytes()
+    if hashlib.sha256(actual).hexdigest() != provenance["sha256"][name]:
+        raise SystemExit(f"The publisher WASM artifact does not match its digest: {name}")
+    if sdk.is_dir() and actual != (sdk / "wasm/dist" / name).read_bytes():
+        raise SystemExit(f"The publisher WASM artifact differs from the SDK artifact: {name}")
+
+if sdk.is_dir():
+    liboqs_pins = (sdk / "scripts/liboqs-version.sh").read_text(encoding="utf-8").splitlines()
+    emscripten_pins = (sdk / "scripts/build-oqs-wasm.sh").read_text(encoding="utf-8").splitlines()
+    if f'LIBOQS_VERSION="{version}"' not in liboqs_pins or f'LIBOQS_COMMIT="{commit}"' not in liboqs_pins:
+        raise SystemExit("The SDK WASM liboqs pin differs from the publisher provenance")
+    for script_name, manifest_key in (
+        ("EXPECTED_EMSCRIPTEN_VERSION", "emscriptenVersion"),
+        ("EXPECTED_EMSCRIPTEN_COMMIT", "emscriptenCommit"),
+    ):
+        if f'{script_name}="{provenance[manifest_key]}"' not in emscripten_pins:
+            raise SystemExit("The SDK WASM Emscripten pin differs from the publisher provenance")
+elif os.environ.get("NOCTWEAVE_JS_PACKAGE_PATH"):
+    raise SystemExit(f"The specified NoctweaveJS checkout does not exist: {sdk}")
+
+dockerfile = (relay / "Dockerfile").read_text(encoding="utf-8")
+bundle = "NoctweaveRelayServer_NoctweaveRelayServer.resources"
+asset_copy = (
+    "COPY --from=builder /app/Sources/NoctweaveRelayServer/Resources/NoctwebOQS "
+    f"/usr/local/bin/{bundle}/NoctwebOQS"
+)
+if asset_copy not in dockerfile:
+    raise SystemExit("The relay release image must contain the publisher WASM resources")
+PY
+
 echo "Checking immutable container bases and runtime users..."
 python3 - <<'PY' \
   "$RELAY_DIR/Dockerfile" \
@@ -93,18 +143,19 @@ for suffix, marker in required.items():
 caddy = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 for marker in (
     "go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7",
-    "xcaddy build v2.11.7",
-    "github.com/mholt/caddy-l4@v0.1.2",
-    "github.com/go-jose/go-jose/v4@v4.1.6",
-    "github.com/go-chi/chi/v5@v5.4.0",
+    "xcaddy build v2.11.9",
+    "github.com/mholt/caddy-l4@v0.1.3",
+    "github.com/go-jose/go-jose/v4@v4.1.9",
+    "github.com/go-chi/chi/v5@v5.5.0",
+    "github.com/klauspost/compress@v1.20.5",
     "go mod download github.com/go-jose/go-jose/v3@v3.0.5",
     "patch --batch --fuzz=0 -p1 -d /opt/noctweave-go-jose-v3 < /tmp/go-jose-v3-rsa-limit.patch",
     "go test -count=1 . ./json ./cipher",
     "--replace github.com/go-jose/go-jose/v3=/opt/noctweave-go-jose-v3",
-    "golang.org/x/crypto@v0.58.0",
-    "golang.org/x/net@v0.62.0",
-    "golang.org/x/text@v0.43.0",
-    "google.golang.org/grpc@v1.84.0",
+    "golang.org/x/crypto@v0.59.0",
+    "golang.org/x/net@v0.63.0",
+    "golang.org/x/text@v0.44.0",
+    "google.golang.org/grpc@v1.85.0",
 ):
     if marker not in caddy:
         raise SystemExit(f"Caddy dependency floor missing: {marker}")
@@ -122,9 +173,12 @@ for path in (pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])):
         raise SystemExit(f"Caddy and coturn must enforce patched Brotli package floor: {path}")
 PY
 
-echo "Checking vendored Apple liboqs version..."
+echo "Checking vendored Apple liboqs version and algorithms..."
 for config in "$ROOT_DIR"/NoctweaveCore/Vendor/liboqs.xcframework/*/Headers/oqs/oqsconfig.h; do
   grep -q "OQS_VERSION_TEXT \"$LIBOQS_VERSION\"" "$config"
+  for algorithm in KEM_ml_kem_768 KEM_ml_kem_1024 SIG_ml_dsa_65 SIG_ml_dsa_87; do
+    grep -qx "#define OQS_ENABLE_$algorithm 1" "$config"
+  done
 done
 
 echo "Checking vendored YubiKit source and local patch..."
@@ -222,18 +276,16 @@ if re.search(r'"ip-address": \["ip-address@(?!10\.3\.1")', lock_text):
     raise SystemExit("bun.lock resolved a vulnerable ip-address release")
 PY
 if ! command -v bun >/dev/null 2>&1; then
-  echo "Bun 1.4.4 or newer is required for frozen desktop dependency verification." >&2
+  echo "Bun 1.4.5 or newer is required for frozen desktop dependency verification." >&2
   exit 1
 fi
 python3 - "$(bun --version)" <<'PY'
+import re
 import sys
 
-try:
-    version = tuple(int(part) for part in sys.argv[1].split("."))
-except ValueError as error:
-    raise SystemExit(f"Could not parse Bun version: {sys.argv[1]}") from error
-if version < (1, 4, 4):
-    raise SystemExit("Bun 1.4.4 or newer is required for release verification")
+match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+[0-9A-Za-z.-]+)?", sys.argv[1])
+if not match or tuple(map(int, match.groups())) < (1, 4, 5):
+    raise SystemExit("Bun 1.4.5 or newer is required for release verification")
 PY
 cp "$RELAY_DIR/package.json" "$VERIFY_TMP_DIR/package.json.before"
 cp "$BUN_LOCK_PATH" "$VERIFY_TMP_DIR/bun.lock.before"
@@ -268,29 +320,29 @@ import sys
 
 manifest = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 if not re.search(
-    r'swift-nio\.git",\s*exact:\s*"2\.104\.0"',
+    r'swift-nio\.git",\s*exact:\s*"2\.105\.3"',
     manifest,
 ):
-    raise SystemExit("SwiftNIO must retain the 2.104.0 pin")
+    raise SystemExit("SwiftNIO must retain the 2.105.3 pin")
 if not re.search(
-    r'swift-crypto\.git",\s*exact:\s*"4\.5\.2"',
+    r'swift-crypto\.git",\s*exact:\s*"5\.2\.0"',
     manifest,
 ):
-    raise SystemExit("Swift Crypto must retain the 4.5.2 pin")
+    raise SystemExit("Swift Crypto must retain the 5.2.0 pin")
 
 resolved = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 nio = next(
     (pin for pin in resolved.get("pins", []) if pin.get("identity") == "swift-nio"),
     None,
 )
-if not nio or nio.get("state", {}).get("version") != "2.104.0":
-    raise SystemExit("Package.resolved must retain SwiftNIO 2.104.0")
+if not nio or nio.get("state", {}).get("version") != "2.105.3":
+    raise SystemExit("Package.resolved must retain SwiftNIO 2.105.3")
 crypto = next(
     (pin for pin in resolved.get("pins", []) if pin.get("identity") == "swift-crypto"),
     None,
 )
-if not crypto or crypto.get("state", {}).get("version") != "4.5.2":
-    raise SystemExit("Package.resolved must retain Swift Crypto 4.5.2")
+if not crypto or crypto.get("state", {}).get("version") != "5.2.0":
+    raise SystemExit("Package.resolved must retain Swift Crypto 5.2.0")
 PY
 
 python3 - <<'PY' "$SECURITY_KEYS_DIR/Vendor/YubiKit/Package.swift" "$SECURITY_KEYS_DIR/Package.resolved"
@@ -309,6 +361,35 @@ PY
 
 echo "Running Linux relay test suite..."
 (cd "$RELAY_DIR" && swift test)
+
+echo "Checking ML-DSA-87 release artifact signatures..."
+(
+  umask 077
+  openssl_binary="$(command -v "${NOCTWEAVE_OPENSSL:-openssl}")"
+  if [[ "$openssl_binary" != /* ]]; then
+    openssl_binary="$PWD/$openssl_binary"
+  fi
+  cd "$VERIFY_TMP_DIR"
+  "$openssl_binary" genpkey -algorithm ML-DSA-87 -out test-release.key
+  "$openssl_binary" pkey -in test-release.key -pubout -out test-release.pub
+  printf '%s\n' "Noctweave release verifier fixture" > test-release.archive
+  signer="$ROOT_DIR/scripts/release-artifact-signature.py"
+  python3 "$signer" sign test-release.archive test-release.sig \
+    --release test-1 --key test-release.key --openssl "$openssl_binary"
+  python3 "$signer" verify test-release.archive test-release.sig \
+    --release test-1 --key test-release.pub --openssl "$openssl_binary"
+  if python3 "$signer" verify test-release.archive test-release.sig \
+    --release test-2 --key test-release.pub --openssl "$openssl_binary" 2>/dev/null; then
+    echo "Release signature accepted a different release identifier." >&2
+    exit 1
+  fi
+  printf '%s\n' "changed" >> test-release.archive
+  if python3 "$signer" verify test-release.archive test-release.sig \
+    --release test-1 --key test-release.pub --openssl "$openssl_binary" 2>/dev/null; then
+    echo "Release signature accepted modified bytes." >&2
+    exit 1
+  fi
+)
 
 echo "Building and scanning final container images..."
 CONTAINER_SCAN_OUTPUT_DIR="${NOCTWEAVE_CONTAINER_SCAN_OUTPUT_DIR:-$VERIFY_TMP_DIR/container-scans}"

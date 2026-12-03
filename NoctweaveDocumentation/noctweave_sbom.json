@@ -33,34 +33,34 @@
     {
       "name": "swift-asn1",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "810496cf121e525d660cd0ea89a758740476b85f",
+      "revision": "811e7af3a1829600a9bc34e03ff70d2e849c28c7",
       "source": "https://github.com/apple/swift-asn1.git",
       "type": "swift-package",
-      "version": "1.5.1"
+      "version": "1.7.6"
     },
     {
       "name": "swift-atomics",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "b601256eab081c0f92f059e12818ac1d4f178ff7",
+      "revision": "0442cb5a3f98ab802acb777929fdb446bda11a34",
       "source": "https://github.com/apple/swift-atomics.git",
       "type": "swift-package",
-      "version": "1.3.0"
+      "version": "1.3.1"
     },
     {
       "name": "swift-collections",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "7b847a3b7008b2dc2f47ca3110d8c782fb2e5c7e",
+      "revision": "1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
       "source": "https://github.com/apple/swift-collections.git",
       "type": "swift-package",
-      "version": "1.3.0"
+      "version": "1.7.7"
     },
     {
       "name": "swift-crypto",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
+      "revision": "b0b1963823fe828065ef49c09c8c9489f43cf7be",
       "source": "https://github.com/apple/swift-crypto.git",
       "type": "swift-package",
-      "version": "4.5.2"
+      "version": "5.2.0"
     },
     {
       "name": "swift-log",
@@ -73,32 +73,32 @@
     {
       "name": "swift-nio",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "6db9d9abd92ad7399b8a564cafbb87d3507245fa",
+      "revision": "7b21dca05cdb80b9806b3000ccc375d3306544e5",
       "source": "https://github.com/apple/swift-nio.git",
       "type": "swift-package",
-      "version": "2.104.0"
+      "version": "2.105.3"
     },
     {
       "name": "swift-system",
       "pinFile": "NoctweaveRelayServer/Package.resolved",
-      "revision": "395a77f0aa927f0ff73941d7ac35f2b46d47c9db",
+      "revision": "640e5755b5826f4437eaeedd366fd776737db62c",
       "source": "https://github.com/apple/swift-system.git",
       "type": "swift-package",
-      "version": "1.6.3"
+      "version": "1.9.0"
     },
     {
       "name": "swift",
       "pinFile": "NoctweaveRelayServer/Dockerfile",
-      "revision": "0a58f05d6c3d3ab48d3cc6f72202fce9bdda52f79f1f6e581c018fa70a590c67",
+      "revision": "a76121ceda0315af40b7c15e71a8447248a318787b0d8b41b212a2812279542f",
       "source": "Dockerfile FROM",
       "stage": "builder",
       "type": "container-base-image",
-      "version": "6.1-jammy"
+      "version": "6.4.3-jammy"
     },
     {
       "name": "ubuntu",
       "pinFile": "NoctweaveRelayServer/Dockerfile",
-      "revision": "076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
+      "revision": "b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb",
       "source": "Dockerfile FROM",
       "stage": "stage-2",
       "type": "container-base-image",
@@ -115,45 +115,87 @@
     {
       "name": "caddy",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
-      "revision": "c4cd20eaa0b69112fd5d4f721ffc9671687e1d5d0b155c8620cf7546dbef94c0",
+      "revision": "86e132d1d6db8850352b2dbc15f82a4cb25363ac305ee41e11405873e5931f37",
       "source": "Dockerfile FROM",
       "stage": "builder",
       "type": "container-base-image",
-      "version": "2-builder"
+      "version": "2.11.9-builder-alpine"
     },
     {
       "name": "caddy",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
-      "revision": "36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e",
+      "revision": "003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
       "source": "Dockerfile FROM",
       "stage": "stage-2",
       "type": "container-base-image",
-      "version": "2"
+      "version": "2.11.9-alpine"
     },
     {
       "name": "coturn/coturn",
       "pinFile": "NoctweaveRelayServer/Dockerfile.coturn",
-      "revision": "c29135c08565810d37053f384584392b7c24b69570fc81a721b878d6fe63e04e",
+      "revision": "974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01",
       "source": "Dockerfile FROM",
       "stage": "stage-1",
       "type": "container-base-image",
-      "version": "4.18.0-r0-alpine"
+      "version": "4.19.2-r0-alpine"
+    },
+    {
+      "architecture": "aarch64",
+      "name": "sqlite-libs",
+      "pinFile": "NoctweaveRelayServer/Dockerfile.coturn",
+      "revision": "e92861972b07c848fbf7e2e5ed20ca872c00f3a87550d01a5f7820d4d02df526",
+      "source": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/sqlite-libs-3.54.1-r0.apk",
+      "stage": "NoctweaveRelayServer-aarch64",
+      "type": "alpine-package",
+      "version": "3.54.1-r0"
+    },
+    {
+      "architecture": "x86_64",
+      "name": "sqlite-libs",
+      "pinFile": "NoctweaveRelayServer/Dockerfile.coturn",
+      "revision": "5dfd76936e795efd988d6bad4949b8d20c410d6dc9dd256da884111f668f3915",
+      "source": "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/sqlite-libs-3.54.1-r0.apk",
+      "stage": "NoctweaveRelayServer-x86_64",
+      "type": "alpine-package",
+      "version": "3.54.1-r0"
     },
     {
       "name": "python",
       "pinFile": "NoctweaveRelayServer/ReticulumBridge/Dockerfile",
-      "revision": "7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8",
+      "revision": "0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd",
       "source": "Dockerfile FROM",
       "stage": "stage-1",
       "type": "container-base-image",
-      "version": "3.13-alpine"
+      "version": "3.15-alpine"
+    },
+    {
+      "architecture": "aarch64",
+      "name": "sqlite-libs",
+      "pinFile": "NoctweaveRelayServer/ReticulumBridge/Dockerfile",
+      "revision": "e92861972b07c848fbf7e2e5ed20ca872c00f3a87550d01a5f7820d4d02df526",
+      "source": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/sqlite-libs-3.54.1-r0.apk",
+      "stage": "ReticulumBridge-aarch64",
+      "type": "alpine-package",
+      "version": "3.54.1-r0"
+    },
+    {
+      "architecture": "x86_64",
+      "name": "sqlite-libs",
+      "pinFile": "NoctweaveRelayServer/ReticulumBridge/Dockerfile",
+      "revision": "5dfd76936e795efd988d6bad4949b8d20c410d6dc9dd256da884111f668f3915",
+      "source": "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/sqlite-libs-3.54.1-r0.apk",
+      "stage": "ReticulumBridge-x86_64",
+      "type": "alpine-package",
+      "version": "3.54.1-r0"
     },
     {
       "name": "github.com/caddyserver/caddy/v2",
+      "patchFile": "NoctweaveRelayServer/CaddyPatches/caddy-v2.11.9-noctweave-cnsa2-tls.patch",
+      "patchSha256": "e9510b9f18493c81131768ef0f64cab0fff21b2b8fde85dd14186a243435b2c0",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://github.com/caddyserver/caddy",
       "type": "go-module",
-      "version": "v2.11.7"
+      "version": "v2.11.9"
     },
     {
       "buildOnly": true,
@@ -168,7 +210,7 @@
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://github.com/go-chi/chi",
       "type": "go-module",
-      "version": "v5.4.0"
+      "version": "v5.5.0"
     },
     {
       "name": "github.com/go-jose/go-jose/v3",
@@ -184,42 +226,58 @@
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://github.com/go-jose/go-jose",
       "type": "go-module",
-      "version": "v4.1.6"
+      "version": "v4.1.9"
+    },
+    {
+      "name": "github.com/klauspost/compress",
+      "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
+      "source": "https://github.com/klauspost/compress",
+      "type": "go-module",
+      "version": "v1.20.5"
     },
     {
       "name": "github.com/mholt/caddy-l4",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://github.com/mholt/caddy-l4",
       "type": "go-module",
-      "version": "v0.1.2"
+      "version": "v0.1.3"
     },
     {
       "name": "golang.org/x/crypto",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://golang.org/x/crypto",
       "type": "go-module",
-      "version": "v0.58.0"
+      "version": "v0.59.0"
     },
     {
       "name": "golang.org/x/net",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://golang.org/x/net",
       "type": "go-module",
-      "version": "v0.62.0"
+      "version": "v0.63.0"
     },
     {
       "name": "golang.org/x/text",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://golang.org/x/text",
       "type": "go-module",
-      "version": "v0.43.0"
+      "version": "v0.44.0"
     },
     {
       "name": "google.golang.org/grpc",
       "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
       "source": "https://google.golang.org/grpc",
       "type": "go-module",
-      "version": "v1.84.0"
+      "version": "v1.85.0"
+    },
+    {
+      "name": "stdlib",
+      "patchFile": "NoctweaveRelayServer/CaddyPatches/go1.27.4-noctweave-cnsa2-tls.patch",
+      "patchSha256": "ef371445515e5333734a205b81967c36654ec605077bcc7681fc5c6d3eb5d17c",
+      "pinFile": "NoctweaveRelayServer/Dockerfile.caddy-l4",
+      "source": "https://go.dev/src/",
+      "type": "go-module",
+      "version": "1.27.4"
     },
     {
       "name": "cffi",
@@ -227,15 +285,23 @@
       "revision": null,
       "source": "https://pypi.org/project/cffi/2.1.1/",
       "type": "python-package",
-      "version": "2.1.1"
+      "version": "2.1.1",
+      "wheelSha256": [
+        "42a494cee34437f05546455144f2b5d9ac09b1face62bcfce597d2e521066688",
+        "cc572dace3f60ef98d7b12ff411d20f5362feb31a0439eab0085bbfd349982d7"
+      ]
     },
     {
       "name": "cryptography",
       "pinFile": "NoctweaveRelayServer/ReticulumBridge/requirements.txt",
       "revision": null,
-      "source": "https://pypi.org/project/cryptography/50.0.2/",
+      "source": "https://pypi.org/project/cryptography/51.0.0/",
       "type": "python-package",
-      "version": "50.0.2"
+      "version": "51.0.0",
+      "wheelSha256": [
+        "12a73c2270a45e622c35426c9c9886b4d923e249da38e8236e55d4021e79f5e8",
+        "25d1c32715cdd1580e981916c7ea59609b3f107796813377b9febfff8d9355cb"
+      ]
     },
     {
       "name": "msgpack",
@@ -243,7 +309,11 @@
       "revision": null,
       "source": "https://pypi.org/project/msgpack/1.2.4/",
       "type": "python-package",
-      "version": "1.2.4"
+      "version": "1.2.4",
+      "wheelSha256": [
+        "59887281c3c163a7afff7dffaaad2f78cd2b513b7e1a7843f1ee8e7cd6a94231",
+        "0a1fd6c31952155b7cd01061288c70303e6554ae855244dfb38a897fd94f8749"
+      ]
     },
     {
       "name": "pycparser",
@@ -251,7 +321,10 @@
       "revision": null,
       "source": "https://pypi.org/project/pycparser/3.12/",
       "type": "python-package",
-      "version": "3.12"
+      "version": "3.12",
+      "wheelSha256": [
+        "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
+      ]
     },
     {
       "name": "pyserial",
@@ -259,15 +332,21 @@
       "revision": null,
       "source": "https://pypi.org/project/pyserial/3.5/",
       "type": "python-package",
-      "version": "3.5"
+      "version": "3.5",
+      "wheelSha256": [
+        "c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0"
+      ]
     },
     {
       "name": "rns",
       "pinFile": "NoctweaveRelayServer/ReticulumBridge/requirements.txt",
       "revision": null,
-      "source": "https://pypi.org/project/rns/1.5.7/",
+      "source": "https://pypi.org/project/rns/1.6.2/",
       "type": "python-package",
-      "version": "1.5.7"
+      "version": "1.6.2",
+      "wheelSha256": [
+        "37257114f991c6d7717c94a4969dc549e46d1d1635f1c83e9d03065ddb200e16"
+      ]
     },
     {
       "direct": true,
@@ -391,18 +470,18 @@
       "name": "@types/bun",
       "pinFile": "NoctweaveRelayServer/bun.lock",
       "revision": null,
-      "source": "https://www.npmjs.com/package/@types/bun/v/1.4.4",
+      "source": "https://www.npmjs.com/package/@types/bun/v/1.4.5",
       "type": "npm-package",
-      "version": "1.4.4"
+      "version": "1.4.5"
     },
     {
       "direct": false,
       "name": "@types/node",
       "pinFile": "NoctweaveRelayServer/bun.lock",
       "revision": null,
-      "source": "https://www.npmjs.com/package/@types/node/v/26.1.1",
+      "source": "https://www.npmjs.com/package/@types/node/v/26.6.11",
       "type": "npm-package",
-      "version": "26.1.1"
+      "version": "26.6.11"
     },
     {
       "direct": false,
@@ -589,18 +668,18 @@
       "name": "bun-types",
       "pinFile": "NoctweaveRelayServer/bun.lock",
       "revision": null,
-      "source": "https://www.npmjs.com/package/bun-types/v/1.4.4",
+      "source": "https://www.npmjs.com/package/bun-types/v/1.4.5",
       "type": "npm-package",
-      "version": "1.4.4"
+      "version": "1.4.5"
     },
     {
       "direct": true,
       "name": "electrobun",
       "pinFile": "NoctweaveRelayServer/bun.lock",
       "revision": null,
-      "source": "https://www.npmjs.com/package/electrobun/v/2.0.5",
+      "source": "https://www.npmjs.com/package/electrobun/v/2.0.8",
       "type": "npm-package",
-      "version": "2.0.5"
+      "version": "2.0.8"
     },
     {
       "direct": true,
@@ -625,29 +704,51 @@
       "name": "undici-types",
       "pinFile": "NoctweaveRelayServer/bun.lock",
       "revision": null,
-      "source": "https://www.npmjs.com/package/undici-types/v/8.3.0",
+      "source": "https://www.npmjs.com/package/undici-types/v/8.9.0",
       "type": "npm-package",
-      "version": "8.3.0"
+      "version": "8.9.0"
     },
     {
       "fileCount": 46,
       "name": "liboqs.xcframework",
-      "revision": "d573633dbe8a318a70a8b59c60a4a27d2c09d14afd2461bdad0322c24a33a59a",
+      "revision": "9a9b5a9b7916a433a2a1ec3d98b8fccc578302a19418f9820f8d218f8e7d8033",
       "source": "NoctweaveCore/Vendor/liboqs.xcframework",
       "type": "vendored-binary",
       "version": "0.16.0"
     },
     {
-      "fileCount": 201,
+      "emscriptenRevision": "ac0578743420bcbe9a4f77d0b6599c25f8d43702",
+      "emscriptenVersion": "7.0.1",
+      "name": "noctweave_oqs.js",
+      "pinFile": "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS/provenance.json",
+      "revision": "9608fb1bdd935d662b560a6acbb515e6acd9177b690dae16555d21f2014d4a39",
+      "source": "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS/noctweave_oqs.js",
+      "type": "vendored-source",
+      "upstreamRevision": "5a1a854b0dc9f2141bdc771c555ee60c37950183",
+      "version": "0.16.0"
+    },
+    {
+      "emscriptenRevision": "ac0578743420bcbe9a4f77d0b6599c25f8d43702",
+      "emscriptenVersion": "7.0.1",
+      "name": "noctweave_oqs.wasm",
+      "pinFile": "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS/provenance.json",
+      "revision": "c9133bbbf1e8974f47182e28811728de1995d2cd95af368b0678f899599081b4",
+      "source": "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS/noctweave_oqs.wasm",
+      "type": "vendored-binary",
+      "upstreamRevision": "5a1a854b0dc9f2141bdc771c555ee60c37950183",
+      "version": "0.16.0"
+    },
+    {
+      "fileCount": 218,
       "license": "Apache-2.0",
       "name": "YubiKit Swift",
       "patchFile": "NoctweaveSecurityKeys/Vendor/YubiKit/local-hardening.patch",
       "pinFile": "NoctweaveSecurityKeys/Vendor/YubiKit/upstream.json",
-      "revision": "19be34b99b5d56e0dfb09e800bb55a03b90888cb5db95452ad9aad63244762a3",
+      "revision": "61b1cba28356fdd2dbf4b4be46605556976ccd36ea8422cb5cfbac865aacff52",
       "source": "https://github.com/Yubico/yubikit-swift",
       "type": "vendored-source",
-      "upstreamRevision": "e19212f2efbca9af280e57542e669885de5acdc1",
-      "version": "1.4.0"
+      "upstreamRevision": "03fe66d15b6e863e87a44c7a263b7bffedda9d79",
+      "version": "1.5.0"
     }
   ],
   "generatedBy": "scripts/generate-sbom.py",
@@ -657,11 +758,14 @@
     "NoctweaveRelayServer/Dockerfile",
     "NoctweaveRelayServer/Dockerfile.caddy-l4",
     "NoctweaveRelayServer/CaddyPatches/go-jose-v3-rsa-limit.patch",
+    "NoctweaveRelayServer/CaddyPatches/go1.27.4-noctweave-cnsa2-tls.patch",
+    "NoctweaveRelayServer/CaddyPatches/caddy-v2.11.9-noctweave-cnsa2-tls.patch",
     "NoctweaveRelayServer/Dockerfile.coturn",
     "NoctweaveRelayServer/ReticulumBridge/Dockerfile",
     "NoctweaveRelayServer/ReticulumBridge/requirements.txt",
     "NoctweaveRelayServer/package.json",
     "NoctweaveRelayServer/bun.lock",
+    "NoctweaveRelayServer/Sources/NoctweaveRelayServer/Resources/NoctwebOQS",
     "NoctweaveCore/Vendor/liboqs.xcframework",
     "NoctweaveSecurityKeys/Vendor/YubiKit"
   ],

@@ -125,15 +125,16 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
         expiresAt: Date,
         createdAt: Date = Date()
     ) throws -> PendingGroupAdmissionV2 {
-        guard invitationBindingDigest.count == 32,
+        guard let parameters = GroupExperimentalParameters(selection: .currentExperimental),
+              invitationBindingDigest.count == parameters.digestBytes,
               createdAt.timeIntervalSince1970.isFinite,
               expiresAt.timeIntervalSince1970.isFinite,
               createdAt < expiresAt else {
             throw PendingGroupAdmissionV2Error.invalidState
         }
         let memberHandle = GroupScopedMemberHandleV2.generate()
-        let signingKey = try SigningKeyPair.generate()
-        let agreementKey = try AgreementKeyPair.generate()
+        let signingKey = try GroupSigningKeyPairV2.generate()
+        let agreementKey = try GroupAgreementKeyPairV2.generate()
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupID,
             memberHandle: memberHandle,
@@ -282,10 +283,12 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
 
     public var isStructurallyValidThrowing: Bool {
         get throws {
-            guard version == Self.version,
-                  invitationBindingDigest.count == 32,
+            guard let parameters = GroupExperimentalParameters(selection: localCredential.selection),
+                  version == Self.version,
+                  invitationBindingDigest.count == parameters.digestBytes,
                   try localCredential.isStructurallyValidThrowing,
                   admission.isStructurallyValid,
+                  admission.selection == localCredential.selection,
                   groupID == localCredential.groupId,
                   groupID == admission.groupId,
                   admission.memberHandle == localCredential.memberHandle,
@@ -300,7 +303,7 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
                   try admission.verified(
                       forGroupId: groupID,
                       memberHandle: localCredential.memberHandle,
-                      selection: .currentExperimental,
+                      selection: localCredential.selection,
                       now: createdAt
                   ) == admission,
                   (pendingRoute == nil) != (activeRoute == nil),
@@ -564,6 +567,7 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
         return activeRoute.localRoute.route.routeID
                 == activeRoute.localRoute.clientCapabilities.routeID
             && advertisedRouteSet.groupID == groupID
+            && advertisedRouteSet.selection == localCredential.selection
             && advertisedRouteSet.ownerCredentialHandle == localCredential.credentialHandle
             && advertisedRouteSet.ownerAdmissionDigest == localCredential.admissionDigest
             && advertisedRouteSet.routes == [advertisedRoute]
@@ -576,6 +580,7 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
         guard let anchor else { return true }
         guard let anchorPinnedAt,
               anchor.baseState.groupId == groupID,
+              anchor.baseState.selection == localCredential.selection,
               anchor.destinationMemberHandle == localCredential.memberHandle,
               anchor.destinationCredentialHandle == localCredential.credentialHandle,
               anchor.destinationAdmissionDigest == localCredential.admissionDigest,
@@ -620,6 +625,8 @@ public struct PendingGroupAdmissionV2: Codable, Equatable, Identifiable,
         guard let welcome else { return true }
         guard let anchor, let welcomeObservedAt,
               welcome.isStructurallyValid,
+              welcome.profile == localCredential.selection.profile,
+              welcome.cipherSuite == localCredential.selection.cipherSuite,
               welcome.groupId == groupID,
               welcome.destinationCredentialHandle == localCredential.credentialHandle,
               welcome.destinationAdmissionDigest == localCredential.admissionDigest,

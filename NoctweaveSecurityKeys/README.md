@@ -83,6 +83,6 @@ See the [implementation and verification record](../NoctweaveDocumentation/secur
 
 ## License
 
-Local hardware-key authentication for Noctweave applications. This Swift package uses the official YubiKit Swift 1.4.0 library source, pinned to commit `e19212f2efbca9af280e57542e669885de5acdc1`, with a documented read-only USB presence accessor and payload-log redaction. Swift Log is pinned to 1.15.1; Noctweave sets vendor logging to warning level before hardware-key operations. See [Vendor/YubiKit/UPSTREAM.md](Vendor/YubiKit/UPSTREAM.md), [NOTICE.md](NOTICE.md), and the retained Apache-2.0 license.
+Local hardware-key authentication for Noctweave applications. This Swift package uses the official YubiKit Swift 1.5.0 library source, pinned to commit `03fe66d15b6e863e87a44c7a263b7bffedda9d79`, with a documented read-only USB presence accessor and payload-log redaction. Swift Log is pinned to 1.15.1; Noctweave sets vendor logging to warning level before hardware-key operations. See [Vendor/YubiKit/UPSTREAM.md](Vendor/YubiKit/UPSTREAM.md), [NOTICE.md](NOTICE.md), and the retained Apache-2.0 license.
 
 The package and its separate desktop helper are AGPL-3.0-or-later. The protocol Core package has no dependency on this SDK. App unlock credentials are local access controls and never become persona, relationship, group, relay, or recovery authorities.

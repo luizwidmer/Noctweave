@@ -1,5 +1,7 @@
 # Noctweave Call Protocol v1
 
+Historical profile. The current SDK implements [Call Protocol v2](call_protocol_v2.md).
+
 Status: experimental. Module: `nw.call@1`. Content type:
 `org.noctweave.call/signal:1.0`.
 

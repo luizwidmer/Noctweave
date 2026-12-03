@@ -4,6 +4,125 @@ import XCTest
 @testable import NoctweaveCore
 
 final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
+    func testCNSAGroupRuntimeBindsJournalReceiptsAndDeletionToV3() async throws {
+        let fixture = try makeSignedFixture(parameters: .experimentalV3)
+        let store = TestGroupRuntimeStore(record: fixture.record)
+        let legacyProvider = NoctweavePQGroupExperimentalProviderV2(parameters: .experimentalV2)
+        XCTAssertThrowsError(try NoctweavePQGroupRuntimeV2(
+            record: fixture.record,
+            persistence: store,
+            provider: legacyProvider
+        )) { error in
+            XCTAssertEqual(error as? GroupRuntimeError, .invalidRecord)
+        }
+        let sender = try NoctweavePQGroupRuntimeV2(
+            record: fixture.record,
+            persistence: store,
+            provider: fixture.provider
+        )
+        let receiver = try NoctweavePQGroupRuntimeV2(
+            record: fixture.record,
+            persistence: TestGroupRuntimeStore(record: fixture.record),
+            provider: fixture.provider
+        )
+        let legacyEvent = GroupConversationEventV2(
+            version: 2,
+            groupID: fixture.record.groupId,
+            authorMemberHandle: fixture.credential.memberHandle,
+            authorCredentialHandle: fixture.credential.credentialHandle,
+            createdAt: fixture.now,
+            kind: .application,
+            content: try XCTUnwrap(.text("previous event version"))
+        )
+        await XCTAssertThrowsErrorAsync(try await sender.prepareApplicationEvent(
+            legacyEvent, at: fixture.now
+        )) { error in
+            XCTAssertEqual(error as? GroupRuntimeError, .invalidRecord)
+        }
+        let event = GroupConversationEventV2(
+            version: 3,
+            groupID: fixture.record.groupId,
+            authorMemberHandle: fixture.credential.memberHandle,
+            authorCredentialHandle: fixture.credential.credentialHandle,
+            createdAt: fixture.now,
+            kind: .application,
+            content: try XCTUnwrap(.text("CNSA group event"))
+        )
+        let envelope = try await sender.prepareApplicationEvent(event, at: fixture.now)
+        XCTAssertEqual(envelope.version, 3)
+        let received = try await receiver.processApplicationEnvelope(envelope, at: fixture.now)
+        XCTAssertEqual(received, event)
+        let receivedRecord = await receiver.snapshot()
+        let receipt = try XCTUnwrap(receivedRecord.applicationVerificationReceipt(for: event.id))
+        XCTAssertTrue(receipt.matches(event: event))
+        XCTAssertEqual(receipt.eventDigest?.count, 48)
+        XCTAssertEqual(receipt.envelopeDigest.count, 48)
+        XCTAssertEqual(receipt.prefixDigest.count, 48)
+        XCTAssertEqual(
+            receipt.envelopeDigest,
+            Data(SHA384.hash(data: try NoctweaveCoder.encode(envelope, sortedKeys: true)))
+        )
+        try assertExactRoundTrip(receivedRecord, as: GroupRuntimeRecord.self)
+
+        let sentRecord = await sender.snapshot()
+        let mixedProfile = try fixture.provider.encryptApplicationEvent(
+            NoctweaveCoder.encode(legacyEvent, sortedKeys: true),
+            state: sentRecord.cryptoState,
+            signedState: fixture.state,
+            localCredential: fixture.credential,
+            eventId: legacyEvent.id,
+            sentAt: fixture.now
+        )
+        await XCTAssertThrowsErrorAsync(try await receiver.processApplicationEnvelope(
+            mixedProfile.envelope, at: fixture.now
+        )) { error in
+            XCTAssertEqual(error as? GroupRuntimeError, .conflictingApplicationEnvelope)
+        }
+        let rejectedRecord = await receiver.snapshot()
+        let rejected = try XCTUnwrap(rejectedRecord.applicationVerificationReceipt(for: legacyEvent.id))
+        XCTAssertEqual(rejected.outcome, .rejectedConflictingEnvelope)
+        XCTAssertNil(rejected.eventDigest)
+        XCTAssertEqual(rejected.prefixDigest.count, 48)
+        XCTAssertEqual(rejectedRecord.events, [event])
+
+        let nextTime = fixture.now.addingTimeInterval(1)
+        let publication = try await receiver.prepareEpoch(
+            operation: .updateMetadata,
+            proposedMembers: fixture.state.members,
+            proposedCredentials: fixture.state.memberCredentials,
+            proposedPermissions: fixture.state.permissions,
+            proposedMetadataDigest: Data(repeating: 0x53, count: 48),
+            idempotencyKey: bytes(0x54),
+            createdAt: nextTime
+        )
+        XCTAssertEqual(publication.signedState.version, 3)
+        let committedRecord = await receiver.snapshot()
+        let intent = try XCTUnwrap(committedRecord.epochIntents.first)
+        XCTAssertEqual(intent.signedCommitDigest.count, 48)
+        XCTAssertEqual(intent.signedCommitDigest, publication.signedCommit.digest)
+        try assertExactRoundTrip(committedRecord, as: GroupRuntimeRecord.self)
+
+        await XCTAssertThrowsErrorAsync(try await sender.prepareDeletion(
+            reasonDigest: bytes(0x55), idempotencyKey: bytes(0x56), createdAt: nextTime
+        )) { error in
+            XCTAssertEqual(error as? GroupRuntimeError, .invalidDeletion)
+        }
+        let tombstone = try await sender.prepareDeletion(
+            reasonDigest: Data(repeating: 0x55, count: 48),
+            idempotencyKey: bytes(0x56),
+            createdAt: nextTime
+        )
+        let deletedRecord = await sender.snapshot()
+        let deletion = try XCTUnwrap(deletedRecord.deletionState)
+        XCTAssertEqual(deletion.version, 3)
+        XCTAssertEqual(deletion.tombstoneArtifactDigest.count, 48)
+        XCTAssertEqual(
+            deletion.tombstoneArtifactDigest,
+            Data(SHA384.hash(data: try NoctweaveCoder.encode(tombstone, sortedKeys: true)))
+        )
+        try assertExactRoundTrip(deletedRecord, as: GroupRuntimeRecord.self)
+    }
+
     func testRuntimePersistsExactApplicationOutboxAndIdempotentInboundReplay() async throws {
         let fixture = try makeSignedFixture()
         let senderStore = TestGroupRuntimeStore(record: fixture.record)
@@ -54,6 +173,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         var mutatedCiphertext = envelope.payload.ciphertext
         mutatedCiphertext[mutatedCiphertext.startIndex] ^= 0x01
         let conflicting = GroupApplicationEnvelopeV2(
+            version: envelope.version,
             profile: envelope.profile,
             cipherSuite: envelope.cipherSuite,
             groupId: envelope.groupId,
@@ -199,7 +319,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             credentialHandle: poisonReceipt.credentialHandle,
             messageCounter: poisonReceipt.messageCounter,
             envelopeDigest: poisonReceipt.envelopeDigest,
-            eventDigest: Data(repeating: 0x42, count: 32),
+            eventDigest: profileDigest(0x42),
             outcome: .accepted
         )
         XCTAssertNotEqual(alternateVerdictDigest, poisonReceipt.prefixDigest)
@@ -589,7 +709,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             transcriptHash: falseFrontier.transcriptHash,
             credentialHandle: falseFrontier.credentialHandle,
             nextCounter: 1,
-            prefixDigest: Data(repeating: 0xa5, count: 32)
+            prefixDigest: profileDigest(0xa5)
         )
         await XCTAssertThrowsErrorAsync(try await runtime.replaceProtectedApplicationEvent(
             previousEventID: nil, with: event.id,
@@ -641,7 +761,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             kind: .application,
             content: try XCTUnwrap(.text("authenticated event"))
         )
-        let envelopeDigest = bytes(0x8b)
+        let envelopeDigest = profileDigest(0x8b)
         let receipt = GroupApplicationVerificationReceiptV2(
             eventID: event.id,
             groupID: event.groupID,
@@ -677,7 +797,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         let foreignTranscript = GroupApplicationVerificationFrontierV2.initial(
             groupID: fixture.record.groupId,
             epoch: fixture.state.epoch,
-            transcriptHash: bytes(0x8c),
+            transcriptHash: profileDigest(0x8c),
             credentialHandle: fixture.credential.credentialHandle
         )
         let foreignHead = fixture.record.replacing(
@@ -734,7 +854,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
                 transcriptHash: anchorBinding.frontiers[0].transcriptHash,
                 credentialHandle: anchorBinding.frontiers[0].credentialHandle,
                 nextCounter: anchorBinding.frontiers[0].nextCounter,
-                prefixDigest: Data(repeating: 0x7a, count: 32)
+                prefixDigest: profileDigest(0x7a)
             )]
         )
         await XCTAssertThrowsErrorAsync(try await runtime.replaceProtectedApplicationEventSeries(
@@ -812,7 +932,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
                     proposedMembers: fixture.state.members,
                     proposedCredentials: fixture.state.memberCredentials,
                     proposedPermissions: fixture.state.permissions,
-                    proposedMetadataDigest: bytes(0xe1),
+                    proposedMetadataDigest: profileDigest(0xe1),
                     idempotencyKey: bytes(0xe2),
                     createdAt: fixture.now.addingTimeInterval(1)
                 )
@@ -1035,7 +1155,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0xe1),
+            proposedMetadataDigest: profileDigest(0xe1),
             idempotencyKey: bytes(0xe2),
             createdAt: fixture.now.addingTimeInterval(1)
         )
@@ -1140,8 +1260,8 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         try assertExactRoundTrip(compacted, as: GroupRuntimeRecord.self)
     }
 
-    func testVersionFiveRuntimeMigratesWithoutRelaxingExactKeys() throws {
-        let fixture = try makeSignedFixture()
+    func testVersionFiveRuntimeDecodesV2ArchiveWithExactKeys() async throws {
+        let fixture = try makeSignedFixture(parameters: .experimentalV2)
         let encoded = try NoctweaveCoder.encode(fixture.record, sortedKeys: true)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         object["formatVersion"] = 5
@@ -1152,16 +1272,24 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         object.removeValue(forKey: "applicationVerificationFrontiers")
         object.removeValue(forKey: "protectedApplicationVerificationBindings")
         let legacyBytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        let migrated = try NoctweaveCoder.decode(GroupRuntimeRecord.self, from: legacyBytes)
-        XCTAssertEqual(migrated.formatVersion, GroupRuntimeRecord.version)
-        XCTAssertTrue(migrated.protectedApplicationEventIDs.isEmpty)
-        XCTAssertTrue(migrated.retiredProtectedApplicationEventIDs.isEmpty)
-        XCTAssertEqual(migrated.applicationVerificationLegacyThroughEpoch,
+        let archived = try NoctweaveCoder.decode(GroupRuntimeRecord.self, from: legacyBytes)
+        XCTAssertEqual(archived.formatVersion, GroupRuntimeRecord.version)
+        XCTAssertTrue(archived.protectedApplicationEventIDs.isEmpty)
+        XCTAssertTrue(archived.retiredProtectedApplicationEventIDs.isEmpty)
+        XCTAssertEqual(archived.applicationVerificationLegacyThroughEpoch,
                        fixture.record.signedState.epoch)
-        XCTAssertTrue(migrated.applicationVerificationReceipts.isEmpty)
-        XCTAssertNil(migrated.currentVerificationFrontiers())
-        XCTAssertTrue(migrated.isStructurallyValid)
-        try assertExactRoundTrip(migrated, as: GroupRuntimeRecord.self)
+        XCTAssertTrue(archived.applicationVerificationReceipts.isEmpty)
+        XCTAssertNil(archived.currentVerificationFrontiers())
+        XCTAssertTrue(archived.isStructurallyValid)
+        try assertExactRoundTrip(archived, as: GroupRuntimeRecord.self)
+        let archiveStore = TestGroupRuntimeStore(record: archived)
+        await XCTAssertThrowsErrorAsync(try await NoctweavePQGroupRuntimeV2.open(
+            persistence: archiveStore
+        )) { error in
+            XCTAssertEqual(error as? GroupRuntimeError, .invalidRecord)
+        }
+        let retainedArchive = await archiveStore.load()
+        XCTAssertEqual(retainedArchive, archived)
 
         object["protectedApplicationEventIDs"] = []
         let extraLegacyField = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
@@ -1178,11 +1306,11 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         let priorV6Bytes = try JSONSerialization.data(
             withJSONObject: priorV6, options: [.sortedKeys]
         )
-        let migratedV6 = try NoctweaveCoder.decode(
+        let archivedV6 = try NoctweaveCoder.decode(
             GroupRuntimeRecord.self, from: priorV6Bytes
         )
-        XCTAssertTrue(migratedV6.retiredProtectedApplicationEventIDs.isEmpty)
-        try assertExactRoundTrip(migratedV6, as: GroupRuntimeRecord.self)
+        XCTAssertTrue(archivedV6.retiredProtectedApplicationEventIDs.isEmpty)
+        try assertExactRoundTrip(archivedV6, as: GroupRuntimeRecord.self)
     }
 
     func testProvisionalStateIsNominalAndApplicationRatchetsRejectReplayAndGaps() throws {
@@ -1268,8 +1396,8 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         )
         let genesisAcceptance = accepted(
             genesis,
-            signedCommitDigest: bytes(0x41),
-            transcriptHash: bytes(0x42)
+            signedCommitDigest: profileDigest(0x41),
+            transcriptHash: profileDigest(0x42)
         )
         let ownerState = try provider.finalizePreparedEpoch(
             genesis,
@@ -1317,8 +1445,8 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         )
         let acceptance = accepted(
             prepared,
-            signedCommitDigest: bytes(0x51),
-            transcriptHash: bytes(0x52)
+            signedCommitDigest: profileDigest(0x51),
+            transcriptHash: profileDigest(0x52)
         )
         let ownerPackage = try XCTUnwrap(prepared.welcomes.first {
             $0.destination == owner.credentialHandle
@@ -1385,7 +1513,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             leaves.append(GroupMemberCredentialV2(
                 memberHandle: memberHandle,
                 credentialHandle: .generate(),
-                admissionDigest: Data(SHA256.hash(data: Data("leaf-\(index)".utf8))),
+                admissionDigest: GroupExperimentalParameters.active.digest(Data("leaf-\(index)".utf8)),
                 signingPublicKey: signingKey,
                 agreementPublicKey: agreementKey,
                 addedEpoch: 1
@@ -1419,7 +1547,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
                 proposedMembers: fixture.state.members,
                 proposedCredentials: fixture.state.memberCredentials,
                 proposedPermissions: fixture.state.permissions,
-                proposedMetadataDigest: bytes(0x62),
+                proposedMetadataDigest: profileDigest(0x62),
                 idempotencyKey: key,
                 createdAt: fixture.now.addingTimeInterval(1)
             )
@@ -1460,7 +1588,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0x72),
+            proposedMetadataDigest: profileDigest(0x72),
             idempotencyKey: key,
             createdAt: fixture.now.addingTimeInterval(1)
         )
@@ -1500,9 +1628,9 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0x73),
+            proposedMetadataDigest: profileDigest(0x73),
             authorCredentialHandle: fixture.credential.credentialHandle,
-            providerCommitDigest: bytes(0x74),
+            providerCommitDigest: profileDigest(0x74),
             idempotencyKey: bytes(0x75),
             signingKey: fixture.credential.signingKey,
             createdAt: fixture.now.addingTimeInterval(6)
@@ -1524,8 +1652,8 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
 
     func testRuntimeCredentialReplacementSurvivesAtomicStateCommit() async throws {
         let fixture = try makeSignedFixture()
-        let replacementSigningKey = try SigningKeyPair.generate()
-        let replacementAgreementKey = try AgreementKeyPair.generate()
+        let replacementSigningKey = try GroupSigningKeyPairV2.generate(selection: fixture.state.selection)
+        let replacementAgreementKey = try GroupAgreementKeyPairV2.generate(selection: fixture.state.selection)
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: fixture.state.groupId,
             memberHandle: fixture.credential.memberHandle,
@@ -1598,7 +1726,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0xa1),
+            proposedMetadataDigest: profileDigest(0xa1),
             idempotencyKey: bytes(0xa2),
             createdAt: fixture.now.addingTimeInterval(1)
         )
@@ -1668,7 +1796,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0x91),
+            proposedMetadataDigest: profileDigest(0x91),
             idempotencyKey: bytes(0x92),
             createdAt: fixture.now.addingTimeInterval(1)
         )
@@ -1682,9 +1810,9 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0x93),
+            proposedMetadataDigest: profileDigest(0x93),
             authorCredentialHandle: fixture.credential.credentialHandle,
-            providerCommitDigest: bytes(0x94),
+            providerCommitDigest: profileDigest(0x94),
             idempotencyKey: bytes(0x95),
             signingKey: fixture.credential.signingKey,
             createdAt: fixture.now.addingTimeInterval(2)
@@ -1717,7 +1845,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: ownerBase.signedState.members,
             proposedCredentials: ownerBase.signedState.memberCredentials,
             proposedPermissions: ownerBase.signedState.permissions,
-            proposedMetadataDigest: bytes(0xA1),
+            proposedMetadataDigest: profileDigest(0xA1),
             idempotencyKey: bytes(0xA2),
             createdAt: fixture.now.addingTimeInterval(2)
         )
@@ -1788,7 +1916,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: ownerBase.signedState.members,
             proposedCredentials: ownerBase.signedState.memberCredentials,
             proposedPermissions: ownerBase.signedState.permissions,
-            proposedMetadataDigest: bytes(0xB1),
+            proposedMetadataDigest: profileDigest(0xB1),
             idempotencyKey: bytes(0xB2),
             createdAt: fixture.now.addingTimeInterval(2)
         )
@@ -1888,7 +2016,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: terminal.signedState.members,
             proposedCredentials: terminal.signedState.memberCredentials,
             proposedPermissions: terminal.signedState.permissions,
-            proposedMetadataDigest: bytes(0xC2),
+            proposedMetadataDigest: profileDigest(0xC2),
             idempotencyKey: bytes(0xC3),
             createdAt: fixture.now.addingTimeInterval(4)
         )) { error in
@@ -2078,7 +2206,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: base.state.members,
             proposedCredentials: base.state.memberCredentials,
             proposedPermissions: base.state.permissions,
-            proposedMetadataDigest: bytes(0xE1),
+            proposedMetadataDigest: profileDigest(0xE1),
             idempotencyKey: bytes(0xE2),
             createdAt: base.now.addingTimeInterval(1)
         )) { error in
@@ -2113,7 +2241,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: base.state.members,
             proposedCredentials: base.state.memberCredentials,
             proposedPermissions: base.state.permissions,
-            proposedMetadataDigest: bytes(0xE3),
+            proposedMetadataDigest: profileDigest(0xE3),
             idempotencyKey: bytes(0xE4),
             createdAt: base.now.addingTimeInterval(1)
         )) { error in
@@ -2197,7 +2325,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: fixture.state.members,
             proposedCredentials: fixture.state.memberCredentials,
             proposedPermissions: fixture.state.permissions,
-            proposedMetadataDigest: bytes(0x72),
+            proposedMetadataDigest: profileDigest(0x72),
             idempotencyKey: bytes(0x73),
             createdAt: fixture.now.addingTimeInterval(1)
         )) { error in
@@ -2206,7 +2334,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         let preparedSnapshot = await runtime.snapshot()
         XCTAssertTrue(preparedSnapshot.epochIntents.isEmpty)
 
-        let reasonDigest = bytes(0x74)
+        let reasonDigest = profileDigest(0x74)
         let idempotencyKey = bytes(0x75)
         let tombstone = try await runtime.prepareDeletion(
             reasonDigest: reasonDigest,
@@ -2295,7 +2423,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: ownerBase.signedState.members,
             proposedCredentials: ownerBase.signedState.memberCredentials,
             proposedPermissions: ownerBase.signedState.permissions,
-            proposedMetadataDigest: bytes(0x81),
+            proposedMetadataDigest: profileDigest(0x81),
             idempotencyKey: bytes(0x82),
             createdAt: fixture.now.addingTimeInterval(2)
         )
@@ -2304,12 +2432,12 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             persistence: TestGroupRuntimeStore(record: ownerBase)
         )
         let conflictingTombstone = try await conflictingRuntime.prepareDeletion(
-            reasonDigest: bytes(0x83),
+            reasonDigest: profileDigest(0x83),
             idempotencyKey: bytes(0x84),
             createdAt: fixture.now.addingTimeInterval(3)
         )
         let acceptedTombstone = try await fixture.owner.prepareDeletion(
-            reasonDigest: bytes(0x85),
+            reasonDigest: profileDigest(0x85),
             idempotencyKey: bytes(0x86),
             createdAt: fixture.now.addingTimeInterval(3)
         )
@@ -2389,7 +2517,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
         terminal = await fixture.member.snapshot()
         XCTAssertEqual(terminal.deletionState?.conflictEvidence.count, 1)
         XCTAssertTrue(terminal.deletionState?.conflictEvidence.allSatisfy({
-            $0.artifactDigest.count == SHA256.byteCount
+            $0.artifactDigest.count == GroupExperimentalParameters.active.digestBytes
         }) == true)
         XCTAssertTrue(try terminal.isStructurallyValidThrowing)
 
@@ -2551,7 +2679,7 @@ final class NoctweavePQGroupRuntimeV2Tests: XCTestCase {
             proposedMembers: ownerState.signedState.members,
             proposedCredentials: ownerState.signedState.memberCredentials,
             proposedPermissions: ownerState.signedState.permissions,
-            proposedMetadataDigest: bytes(0x51),
+            proposedMetadataDigest: profileDigest(0x51),
             idempotencyKey: bytes(0x52),
             createdAt: fixture.now.addingTimeInterval(20)
         )
@@ -2682,8 +2810,8 @@ private func makeAddMemberInvitation(
     base: SignedGroupRuntimeFixture
 ) async throws -> AddMemberInvitationFixture {
     let memberHandle = GroupScopedMemberHandleV2.generate()
-    let signingKey = try SigningKeyPair.generate()
-    let agreementKey = try AgreementKeyPair.generate()
+    let signingKey = try GroupSigningKeyPairV2.generate(selection: base.state.selection)
+    let agreementKey = try GroupAgreementKeyPairV2.generate(selection: base.state.selection)
     let admission = try GroupCredentialAdmissionV2.create(
         groupId: base.state.groupId,
         memberHandle: memberHandle,
@@ -2813,12 +2941,14 @@ private func makeTwoMemberRuntimeFixture() async throws -> TwoMemberRuntimeFixtu
     )
 }
 
-private func makeSignedFixture() throws -> SignedGroupRuntimeFixture {
+private func makeSignedFixture(
+    parameters: GroupExperimentalParameters = .active
+) throws -> SignedGroupRuntimeFixture {
     let now = Date(timeIntervalSince1970: 1_789_000_000)
     let groupId = UUID()
     let memberHandle = GroupScopedMemberHandleV2.generate()
-    let signingKey = try SigningKeyPair.generate()
-    let agreementKey = try AgreementKeyPair.generate()
+    let signingKey = try GroupSigningKeyPairV2.generate(selection: parameters.selection)
+    let agreementKey = try GroupAgreementKeyPairV2.generate(selection: parameters.selection)
     let admission = try GroupCredentialAdmissionV2.create(
         groupId: groupId,
         memberHandle: memberHandle,
@@ -2838,7 +2968,7 @@ private func makeSignedFixture() throws -> SignedGroupRuntimeFixture {
         agreementKey: agreementKey
     )
     let creator = GroupMemberV2(id: memberHandle, role: .owner, addedEpoch: 1)
-    let provider = NoctweavePQGroupExperimentalProviderV2()
+    let provider = NoctweavePQGroupExperimentalProviderV2(parameters: parameters)
     let membership = try provider.membership(
         groupId: groupId,
         epoch: 1,
@@ -2896,9 +3026,9 @@ private func makeCredential(
         groupId: groupId,
         memberHandle: memberHandle,
         credentialHandle: .generate(),
-        admissionDigest: Data(SHA256.hash(data: Data([marker]))),
-        signingKey: try SigningKeyPair.generate(),
-        agreementKey: try AgreementKeyPair.generate()
+        admissionDigest: GroupExperimentalParameters.active.digest(Data([marker])),
+        signingKey: try GroupSigningKeyPairV2.generate(selection: GroupExperimentalParameters.active.selection),
+        agreementKey: try GroupAgreementKeyPairV2.generate(selection: GroupExperimentalParameters.active.selection)
     )
 }
 
@@ -2988,6 +3118,10 @@ private func accepted(
 
 private func bytes(_ value: UInt8) -> Data {
     Data(repeating: value, count: 32)
+}
+
+private func profileDigest(_ value: UInt8) -> Data {
+    Data(repeating: value, count: GroupExperimentalParameters.active.digestBytes)
 }
 
 private func assertExactRoundTrip<T: Codable & Equatable>(

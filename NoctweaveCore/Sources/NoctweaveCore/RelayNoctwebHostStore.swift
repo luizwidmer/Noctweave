@@ -51,37 +51,39 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
     }
 
     private struct Snapshot: Codable {
-        static let version = 1
+        static let version = 4
 
         let version: Int
+        let signingPublicKeyDigest: Data
         let records: [String: Record]
-        let names: [String: NoctweaveNetHostNameBindingRequestV1]
+        let names: [String: NoctweaveNetHostNameBindingRequestV2]
     }
 
     private let queue = DispatchQueue(
         label: "org.noctweave.core.native-noctweb-host"
     )
     private let directoryURL: URL?
-    private let signingPrivateKey: Curve25519.Signing.PrivateKey
+    private let signingKey: MLDSAKeyPair
     private let defaultTTLSeconds: Int
     private let maximumObjects: Int
     private let maximumTotalBytes: UInt64
     private var records: [String: Record] = [:]
     private var names:
-        [String: NoctweaveNetHostNameBindingRequestV1] = [:]
+        [String: NoctweaveNetHostNameBindingRequestV2] = [:]
     private var memoryPayloads: [String: Data] = [:]
 
     public init(
         directoryURL: URL?,
-        signingPrivateKeyData: Data,
+        signingKey: MLDSAKeyPair,
         defaultTTLSeconds: Int = 86_400,
         maximumObjects: Int = 4_096,
         maximumTotalBytes: UInt64 = 4 * 1_024 * 1_024 * 1_024
     ) throws {
         self.directoryURL = directoryURL?.standardizedFileURL
-        signingPrivateKey = try Curve25519.Signing.PrivateKey(
-            rawRepresentation: signingPrivateKeyData
-        )
+        guard signingKey.algorithm == .mlDsa87 else {
+            throw RelayNoctwebHostStoreError.invalidRequest
+        }
+        self.signingKey = signingKey
         self.defaultTTLSeconds = min(
             max(
                 defaultTTLSeconds,
@@ -96,16 +98,8 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
         )
     }
 
-    public static func generateSigningPrivateKey() -> Data {
-        Curve25519.Signing.PrivateKey().rawRepresentation
-    }
-
-    public var signingPrivateKeyData: Data {
-        signingPrivateKey.rawRepresentation
-    }
-
     public var signingPublicKey: Data {
-        signingPrivateKey.publicKey.rawRepresentation
+        signingKey.publicKeyData
     }
 
     public func load() throws {
@@ -136,17 +130,19 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
                 from: indexData
             )
             guard snapshot.version == Snapshot.version,
+                  snapshot.signingPublicKeyDigest == Data(SHA384.hash(data: signingPublicKey)),
                   snapshot.records.count <= maximumObjects,
                   snapshot.names.count <= maximumObjects,
                   snapshot.records.allSatisfy({ key, record in
                       key == record.objectID
                           && record.isStructurallyValid
                   }),
-                  snapshot.names.allSatisfy({ key, binding in
-                      key == Self.nameKey(
+                  try snapshot.names.allSatisfy({ key, binding in
+                      guard key == Self.nameKey(
                           suffix: binding.relaySuffix,
                           siteLabel: binding.siteLabel
-                      ) && binding.isStructurallyValid
+                      ) else { return false }
+                      return try binding.verifyThrowing(expectedHostSigningPublicKey: signingPublicKey)
                   }),
                   snapshot.records.values.reduce(
                       UInt64(0),
@@ -174,7 +170,7 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
     func put(
         _ request: NoctweaveNetHostPutRequest,
         now: Date = Date()
-    ) throws -> NoctweaveNetHostingReceipt {
+    ) throws -> NoctweaveNetHostingReceiptV2 {
         try queue.sync {
             guard request.isStructurallyValid else {
                 throw RelayNoctwebHostStoreError.invalidRequest
@@ -321,11 +317,11 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
     }
 
     func bindName(
-        _ request: NoctweaveNetHostNameBindingRequestV1,
+        _ request: NoctweaveNetHostNameBindingRequestV2,
         now: Date = Date()
-    ) throws -> NoctweaveNetHostNameBindingRequestV1 {
+    ) throws -> NoctweaveNetHostNameBindingRequestV2 {
         try queue.sync {
-            guard request.isStructurallyValid else {
+            guard try request.verifyThrowing(expectedHostSigningPublicKey: signingPublicKey) else {
                 throw RelayNoctwebHostStoreError.invalidRequest
             }
             try pruneExpiredLocked(now: now)
@@ -370,7 +366,7 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
     func resolveName(
         _ request: NoctweaveNetHostNameRequestV1,
         now: Date = Date()
-    ) throws -> NoctweaveNetHostNameBindingRequestV1? {
+    ) throws -> NoctweaveNetHostNameBindingRequestV2? {
         try queue.sync {
             guard request.isStructurallyValid else {
                 throw RelayNoctwebHostStoreError.invalidRequest
@@ -387,26 +383,24 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
 
     private func receipt(
         for record: Record
-    ) throws -> NoctweaveNetHostingReceipt {
-        let unsigned = NoctweaveNetHostingReceipt(
+    ) throws -> NoctweaveNetHostingReceiptV2 {
+        let unsigned = NoctweaveNetHostingReceiptV2(
             objectID: record.objectID,
             byteCount: record.byteCount,
             storedAt: record.storedAt,
             expiresAt: record.expiresAt,
             signingPublicKey:
-                signingPrivateKey.publicKey.rawRepresentation,
-            signature: Data(repeating: 0, count: 64)
+                signingPublicKey,
+            signature: Data()
         )
-        return NoctweaveNetHostingReceipt(
+        return NoctweaveNetHostingReceiptV2(
             objectID: record.objectID,
             byteCount: record.byteCount,
             storedAt: record.storedAt,
             expiresAt: record.expiresAt,
             signingPublicKey:
-                signingPrivateKey.publicKey.rawRepresentation,
-            signature: try signingPrivateKey.signature(
-                for: unsigned.signingPayload
-            )
+                signingPublicKey,
+            signature: try signingKey.sign(unsigned.signingPayload)
         )
     }
 
@@ -498,6 +492,7 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
         let data = try encoder.encode(
             Snapshot(
                 version: Snapshot.version,
+                signingPublicKeyDigest: Data(SHA384.hash(data: signingPublicKey)),
                 records: records,
                 names: names
             )
@@ -553,9 +548,9 @@ public final class RelayNoctwebHostStore: @unchecked Sendable {
     }
 }
 
-private extension NoctweaveNetHostNameBindingRequestV1 {
+private extension NoctweaveNetHostNameBindingRequestV2 {
     func hasSameNativeHostBindingTarget(
-        as other: NoctweaveNetHostNameBindingRequestV1
+        as other: NoctweaveNetHostNameBindingRequestV2
     ) -> Bool {
         version == other.version
             && relaySuffix == other.relaySuffix

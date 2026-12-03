@@ -4,19 +4,41 @@ import XCTest
 @testable import NoctweaveRelayServer
 
 final class NoctwebDataStoreTests: XCTestCase {
+    private struct PublisherKey {
+        let privateKey: Data
+        let publicKey: Data
+
+        init() throws {
+            let pair = try OQSSignatureVerifier.shared.generateKeyPairThrowing(
+                algorithm: NoctwebDataV2.signingAlgorithm
+            )
+            privateKey = pair.privateKey
+            publicKey = pair.publicKey
+        }
+
+        func sign(_ data: Data) throws -> Data {
+            try OQSSignatureVerifier.shared.signThrowing(
+                data: data,
+                privateKey: privateKey,
+                publicKey: publicKey,
+                algorithm: NoctwebDataV2.signingAlgorithm
+            )
+        }
+    }
+
     func testMalformedAuthorizationTranscriptFailsClosedWithoutTrapping() {
-        let authorization = NoctwebDataAuthorizationV1(
+        let authorization = NoctwebDataAuthorizationV2(
             actorKind: .publisher,
-            actorID: "nwpub1_" + String(repeating: "a", count: 64),
-            nonce: Data(repeating: 1, count: NoctwebDataV1.nonceBytes),
+            actorID: "nwpub2_" + String(repeating: "a", count: 96),
+            nonce: Data(repeating: 1, count: NoctwebDataV2.nonceBytes),
             expiresAt: Date(timeIntervalSince1970: .nan),
             signature: Data(
                 repeating: 2,
-                count: NoctwebDataV1.publisherSignatureBytes
+                count: NoctwebDataV2.publisherSignatureBytes
             )
         )
-        let request = NoctwebDataRecordGetRequestV1(
-            databaseID: "nwdb1_" + String(repeating: "b", count: 64),
+        let request = NoctwebDataRecordGetRequestV2(
+            databaseID: "nwdb2_" + String(repeating: "b", count: 96),
             collection: "records",
             recordID: "item",
             authorization: authorization
@@ -24,7 +46,7 @@ final class NoctwebDataStoreTests: XCTestCase {
 
         XCTAssertFalse(authorization.isStructurallyValid)
         XCTAssertFalse(request.isStructurallyValid)
-        XCTAssertFalse(NoctwebDataTranscriptV1.getRecord(request).isEmpty)
+        XCTAssertFalse(NoctwebDataTranscriptV2.getRecord(request).isEmpty)
     }
 
     func testRelayHandlerReadsLiveProvisioningConfiguration() throws {
@@ -43,7 +65,7 @@ final class NoctwebDataStoreTests: XCTestCase {
             relayConfiguration: initial,
             relayConfigurationStore: configurationStore,
             relayIdentityRuntime: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             forwardingRequestTimeoutSeconds: 2,
             noctwebDataStore: RelayNoctwebDataStore()
@@ -84,38 +106,36 @@ final class NoctwebDataStoreTests: XCTestCase {
         limiter.release()
     }
 
-    func testJavaScriptPublisherWriteFixtureDecodes() throws {
+    func testRetiredJavaScriptPublisherWriteFixtureIsRejected() {
         let fixture = Data(#"""
         {"databaseID":"nwdb1_0addfd02b26e7678f5503ad95acf98b2b660435245dcc1129c0469b923295991","collection":"catalog","recordID":"tea","payload":"eyJhbGdvcml0aG0iOiJBRVMtMjU2LUdDTSIsImNpcGhlcnRleHQiOiJKTWkyRFNKMFovSlZwY1U1Q0lRMElNOTd1aXNDbmhKTkdvaGdqNGR0eDB1WnB3MTZ0UFJJS0c4PSIsImtleUlEIjoiMk9LemdvVXN0emUwZEZIazN6aVlvM2hGc0o2V2RoaW1SSk1YZkRyVXJzcz0iLCJub25jZSI6InhUWEpobUhUNUNZRzM3ejMiLCJ2ZXJzaW9uIjoxfQ==","expectedRevision":0,"idempotencyKey":"72XdilVz9FaP+jIcSFiCgoJxeIfC+zMw2e55VY2AVYE=","authorization":{"actorKind":"publisher","actorID":"nwpub1_0141db19e5bf1c573e8c13e27b452cb4788658c6860ad54bca34d7fcb3fb93da","nonce":"mnZ9CQW8JooaIY/EMWQvzSl2sTVKD4/w/Xq1FnC+9Rw=","expiresAt":"2026-08-14T00:03:05Z","signature":"vZ/MQsEelDXzTQSEhfRNP3M0AqmTX6kDcafqW1aDdJBwCcB1hRbUx5W/LF8aAqd84gFI+U13K3cW/QzTeN0ECg=="}}
         """#.utf8)
-        let decoded = try RelayCodec.decoder().decode(
-            NoctwebDataRecordPutRequestV1.self,
+        XCTAssertThrowsError(try RelayCodec.decoder().decode(
+            NoctwebDataRecordPutRequestV2.self,
             from: fixture
-        )
-        XCTAssertEqual(decoded.collection, "catalog")
-        XCTAssertEqual(decoded.recordID, "tea")
+        ))
     }
 
     func testRecordValidationRejectsExhaustedRevisionWithoutOverflowing() throws {
-        let databaseID = "nwdb1_" + String(repeating: "a", count: 64)
+        let databaseID = "nwdb2_" + String(repeating: "a", count: 96)
         let payloadEncoder = JSONEncoder()
         payloadEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let payload = try payloadEncoder.encode(NoctwebDataEncryptedPayloadV1(
-            keyID: Data(repeating: 1, count: NoctwebDataV1.payloadKeyIDBytes),
-            nonce: Data(repeating: 2, count: NoctwebDataV1.payloadNonceBytes),
+        let payload = try payloadEncoder.encode(NoctwebDataEncryptedPayloadV2(
+            keyID: Data(repeating: 1, count: NoctwebDataV2.payloadKeyIDBytes),
+            nonce: Data(repeating: 2, count: NoctwebDataV2.payloadNonceBytes),
             ciphertext: Data(repeating: 3, count: 17)
         ))
-        let provenance = NoctwebDataRecordProvenanceV1(
+        let provenance = NoctwebDataRecordProvenanceV2(
             actorKind: .publisher,
-            actorID: "nwpub1_" + String(repeating: "b", count: 64),
-            actorSigningPublicKey: Data(repeating: 3, count: NoctwebDataV1.publisherPublicKeyBytes),
-            authorizationNonce: Data(repeating: 4, count: NoctwebDataV1.nonceBytes),
+            actorID: "nwpub2_" + String(repeating: "b", count: 96),
+            actorSigningPublicKey: Data(repeating: 3, count: NoctwebDataV2.publisherPublicKeyBytes),
+            authorizationNonce: Data(repeating: 4, count: NoctwebDataV2.nonceBytes),
             authorizationExpiresAt: Date(timeIntervalSince1970: 2),
-            idempotencyKey: Data(repeating: 5, count: NoctwebDataV1.idempotencyKeyBytes),
+            idempotencyKey: Data(repeating: 5, count: NoctwebDataV2.idempotencyKeyBytes),
             expectedRevision: .max,
-            signature: Data(repeating: 6, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 6, count: NoctwebDataV2.publisherSignatureBytes)
         )
-        let record = NoctwebDataRecordV1(
+        let record = NoctwebDataRecordV2(
             databaseID: databaseID,
             collection: "items",
             recordID: "one",
@@ -137,14 +157,14 @@ final class NoctwebDataStoreTests: XCTestCase {
         let sqliteURL = directory.appendingPathComponent("relay_store.sqlite")
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
 
-        let publisher = Curve25519.Signing.PrivateKey()
+        let publisher = try PublisherKey()
         let origin = makeOrigin(publisher: publisher)
         let store = RelayNoctwebDataStore(fileURL: sqliteURL)
         try store.load()
         let create = try makeCreate(origin: origin, publisher: publisher)
         XCTAssertTrue(try store.createDatabase(create).created)
 
-        let account = try OQSSignatureVerifier.shared.generateKeyPairThrowing()
+        let account = try OQSSignatureVerifier.shared.generateKeyPairThrowing(algorithm: NoctwebDataV2.signingAlgorithm)
         let registration = try makeRegistration(
             databaseID: origin.databaseID,
             privateKey: account.privateKey,
@@ -229,7 +249,7 @@ final class NoctwebDataStoreTests: XCTestCase {
             collection: "products",
             limit: 8
         )).records, [record])
-        XCTAssertTrue(try tableExists("noctweb_data_databases_v2", at: sqliteURL))
+        XCTAssertTrue(try tableExists("noctweb_data_databases_v3", at: sqliteURL))
         XCTAssertFalse(try tableExists("noctweb_data_service_v1", at: sqliteURL))
 
         let delete = try makeDelete(record: record, origin: origin, publisher: publisher)
@@ -242,14 +262,21 @@ final class NoctwebDataStoreTests: XCTestCase {
     }
 
     func testWireRejectsUnknownFieldsAndInvalidSignature() throws {
-        let publisher = Curve25519.Signing.PrivateKey()
+        let publisher = try PublisherKey()
         let origin = makeOrigin(publisher: publisher)
         let create = try makeCreate(origin: origin, publisher: publisher)
-        let request = RelayRequest.createNoctwebDatabaseV1(create)
+        let request = RelayRequest.createNoctwebDatabaseV2(create)
         let encoded = try RelayCodec.encoder(sortedKeys: true).encode(request)
         XCTAssertEqual(try RelayCodec.decoder().decode(RelayRequest.self, from: encoded), request)
 
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object["version"] as? Int, 2)
+        var retiredFrame = object
+        retiredFrame["version"] = 1
+        XCTAssertThrowsError(try RelayCodec.decoder().decode(
+            RelayRequest.self,
+            from: JSONSerialization.data(withJSONObject: retiredFrame)
+        ))
         var body = try XCTUnwrap(object["body"] as? [String: Any])
         body["unexpected"] = true
         object["body"] = body
@@ -265,22 +292,22 @@ final class NoctwebDataStoreTests: XCTestCase {
         )
         putObject["unexpected"] = true
         XCTAssertThrowsError(try RelayCodec.decoder().decode(
-            NoctwebDataRecordPutRequestV1.self,
+            NoctwebDataRecordPutRequestV2.self,
             from: JSONSerialization.data(withJSONObject: putObject)
         ))
 
-        let invalid = NoctwebDataDatabaseCreateRequestV1(
+        let invalid = NoctwebDataDatabaseCreateRequestV2(
             origin: create.origin,
             collections: create.collections,
             idempotencyKey: create.idempotencyKey,
-            signature: Data(repeating: 9, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 9, count: NoctwebDataV2.publisherSignatureBytes)
         )
         XCTAssertThrowsError(try RelayNoctwebDataStore().createDatabase(invalid)) {
             XCTAssertEqual($0 as? RelayNoctwebDataStoreError, .authenticationRequired)
         }
     }
 
-    func testLegacyPlaintextSnapshotFailsClosed() throws {
+    func testFreshStoreIsolatesRetiredDatabaseTables() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let sqliteURL = directory.appendingPathComponent("relay_store.sqlite")
@@ -301,11 +328,37 @@ final class NoctwebDataStoreTests: XCTestCase {
             );
             INSERT INTO noctweb_data_service_v1 (singleton, snapshot)
             VALUES (1, X'7B7D');
+            CREATE TABLE noctweb_data_databases_v2 (
+                database_id TEXT PRIMARY KEY NOT NULL,
+                state BLOB NOT NULL
+            );
+            INSERT INTO noctweb_data_databases_v2 (database_id, state)
+            VALUES ('retired', X'7B7D');
             """, nil, nil, nil), SQLITE_OK)
 
-        XCTAssertThrowsError(try RelayNoctwebDataStore(fileURL: sqliteURL).load()) {
-            XCTAssertEqual($0 as? RelayNoctwebDataStoreError, .corruptPersistence)
+        let store = RelayNoctwebDataStore(fileURL: sqliteURL)
+        try store.load()
+        let publisher = try PublisherKey()
+        let origin = makeOrigin(publisher: publisher)
+        let request = try makeCreate(origin: origin, publisher: publisher)
+        XCTAssertTrue(try store.createDatabase(request).created)
+        let reopened = RelayNoctwebDataStore(fileURL: sqliteURL)
+        try reopened.load()
+        XCTAssertFalse(try reopened.createDatabase(request).created)
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(opened, """
+            SELECT snapshot FROM noctweb_data_service_v1 WHERE singleton = 1
+            UNION ALL
+            SELECT state FROM noctweb_data_databases_v2 WHERE database_id = 'retired';
+            """, -1, &statement, nil), SQLITE_OK)
+        let rows = try XCTUnwrap(statement)
+        defer { sqlite3_finalize(rows) }
+        for _ in 0..<2 {
+            XCTAssertEqual(sqlite3_step(rows), SQLITE_ROW)
+            let bytes = try XCTUnwrap(sqlite3_column_blob(rows, 0))
+            XCTAssertEqual(Data(bytes: bytes, count: Int(sqlite3_column_bytes(rows, 0))), Data("{}".utf8))
         }
+        XCTAssertEqual(sqlite3_step(rows), SQLITE_DONE)
     }
 
     func testSQLiteSymlinkTargetIsRejected() throws {
@@ -330,8 +383,8 @@ final class NoctwebDataStoreTests: XCTestCase {
         }
     }
 
-    private func makeOrigin(publisher: Curve25519.Signing.PrivateKey) -> NoctwebDataOriginV1 {
-        let publicKey = publisher.publicKey.rawRepresentation
+    private func makeOrigin(publisher: PublisherKey) -> NoctwebDataOriginV2 {
+        let publicKey = publisher.publicKey
         return .init(
             relaySuffix: NoctwebRelaySuffixV1(rawValue: ".store")!,
             siteLabel: "market",
@@ -341,53 +394,53 @@ final class NoctwebDataStoreTests: XCTestCase {
     }
 
     private func makeCreate(
-        origin: NoctwebDataOriginV1,
-        publisher: Curve25519.Signing.PrivateKey
-    ) throws -> NoctwebDataDatabaseCreateRequestV1 {
+        origin: NoctwebDataOriginV2,
+        publisher: PublisherKey
+    ) throws -> NoctwebDataDatabaseCreateRequestV2 {
         let collections = [
-            NoctwebDataCollectionV1(
+            NoctwebDataCollectionV2(
                 name: "products",
                 readPolicy: .publicRead,
                 writePolicy: .publisher
             ),
-            NoctwebDataCollectionV1(
+            NoctwebDataCollectionV2(
                 name: "mixed",
                 readPolicy: .ownerOrPublisher,
                 writePolicy: .ownerOrPublisher
             ),
-            NoctwebDataCollectionV1(
+            NoctwebDataCollectionV2(
                 name: "notices",
                 readPolicy: .publicRead,
                 writePolicy: .publisher
             ),
-            NoctwebDataCollectionV1(
+            NoctwebDataCollectionV2(
                 name: "private-notices",
                 readPolicy: .owner,
                 writePolicy: .publisher
             ),
         ]
-        let key = Data(repeating: 1, count: NoctwebDataV1.idempotencyKeyBytes)
-        let draft = NoctwebDataDatabaseCreateRequestV1(
+        let key = Data(repeating: 1, count: NoctwebDataV2.idempotencyKeyBytes)
+        let draft = NoctwebDataDatabaseCreateRequestV2(
             origin: origin,
             collections: collections,
             idempotencyKey: key,
-            signature: Data(repeating: 0, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 0, count: NoctwebDataV2.publisherSignatureBytes)
         )
         return .init(
             origin: origin,
             collections: collections,
             idempotencyKey: key,
-            signature: try publisher.signature(for: NoctwebDataTranscriptV1.createDatabase(draft))
+            signature: try publisher.sign(NoctwebDataTranscriptV2.createDatabase(draft))
         )
     }
 
     private func makePut(
-        origin: NoctwebDataOriginV1,
-        publisher: Curve25519.Signing.PrivateKey,
+        origin: NoctwebDataOriginV2,
+        publisher: PublisherKey,
         collection: String = "products",
         recordID: String = "coffee",
         ownerAccountID: String? = nil
-    ) throws -> NoctwebDataRecordPutRequestV1 {
+    ) throws -> NoctwebDataRecordPutRequestV2 {
         let payload = try makeEncryptedPayload(
             Data(#"{"name":"Coffee","price":8}"#.utf8),
             databaseID: origin.databaseID,
@@ -396,19 +449,19 @@ final class NoctwebDataStoreTests: XCTestCase {
             ownerAccountID: ownerAccountID,
             revision: 1
         )
-        let nonce = Data(repeating: 2, count: NoctwebDataV1.nonceBytes)
+        let nonce = Data(repeating: 2, count: NoctwebDataV2.nonceBytes)
         let idempotencyKey = Data(SHA256.hash(data: Data(
             "put\u{0}\(collection)\u{0}\(ownerAccountID ?? "")\u{0}\(recordID)".utf8
         )))
         let expiresAt = Date(timeIntervalSince1970: 120)
-        let draftAuthorization = NoctwebDataAuthorizationV1(
+        let draftAuthorization = NoctwebDataAuthorizationV2(
             actorKind: .publisher,
             actorID: origin.publisherID,
             nonce: nonce,
             expiresAt: expiresAt,
-            signature: Data(repeating: 0, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 0, count: NoctwebDataV2.publisherSignatureBytes)
         )
-        let draft = NoctwebDataRecordPutRequestV1(
+        let draft = NoctwebDataRecordPutRequestV2(
             databaseID: origin.databaseID,
             collection: collection,
             recordID: recordID,
@@ -431,29 +484,29 @@ final class NoctwebDataStoreTests: XCTestCase {
                 actorID: origin.publisherID,
                 nonce: nonce,
                 expiresAt: expiresAt,
-                signature: try publisher.signature(for: NoctwebDataTranscriptV1.putRecord(draft))
+                signature: try publisher.sign(NoctwebDataTranscriptV2.putRecord(draft))
             )
         )
     }
 
     private func makeDelete(
-        record: NoctwebDataRecordV1,
-        origin: NoctwebDataOriginV1,
-        publisher: Curve25519.Signing.PrivateKey
-    ) throws -> NoctwebDataRecordDeleteRequestV1 {
-        let nonce = Data(repeating: 4, count: NoctwebDataV1.nonceBytes)
+        record: NoctwebDataRecordV2,
+        origin: NoctwebDataOriginV2,
+        publisher: PublisherKey
+    ) throws -> NoctwebDataRecordDeleteRequestV2 {
+        let nonce = Data(repeating: 4, count: NoctwebDataV2.nonceBytes)
         let key = Data(SHA256.hash(data: Data(
             "\(record.collection)\u{0}\(record.ownerAccountID ?? "")\u{0}\(record.recordID)".utf8
         )))
         let expiresAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) + 120)
-        let draftAuthorization = NoctwebDataAuthorizationV1(
+        let draftAuthorization = NoctwebDataAuthorizationV2(
             actorKind: .publisher,
             actorID: origin.publisherID,
             nonce: nonce,
             expiresAt: expiresAt,
-            signature: Data(repeating: 0, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 0, count: NoctwebDataV2.publisherSignatureBytes)
         )
-        let draft = NoctwebDataRecordDeleteRequestV1(
+        let draft = NoctwebDataRecordDeleteRequestV2(
             databaseID: record.databaseID,
             collection: record.collection,
             recordID: record.recordID,
@@ -474,28 +527,28 @@ final class NoctwebDataStoreTests: XCTestCase {
                 actorID: origin.publisherID,
                 nonce: nonce,
                 expiresAt: expiresAt,
-                signature: try publisher.signature(for: NoctwebDataTranscriptV1.deleteRecord(draft))
+                signature: try publisher.sign(NoctwebDataTranscriptV2.deleteRecord(draft))
             )
         )
     }
 
     private func makePublisherGet(
-        origin: NoctwebDataOriginV1,
-        publisher: Curve25519.Signing.PrivateKey,
+        origin: NoctwebDataOriginV2,
+        publisher: PublisherKey,
         collection: String,
         recordID: String,
         ownerAccountID: String? = nil
-    ) throws -> NoctwebDataRecordGetRequestV1 {
-        let nonce = Data(repeating: 6, count: NoctwebDataV1.nonceBytes)
+    ) throws -> NoctwebDataRecordGetRequestV2 {
+        let nonce = Data(repeating: 6, count: NoctwebDataV2.nonceBytes)
         let expiresAt = Date(timeIntervalSince1970: 120)
-        let draftAuthorization = NoctwebDataAuthorizationV1(
+        let draftAuthorization = NoctwebDataAuthorizationV2(
             actorKind: .publisher,
             actorID: origin.publisherID,
             nonce: nonce,
             expiresAt: expiresAt,
-            signature: Data(repeating: 0, count: NoctwebDataV1.publisherSignatureBytes)
+            signature: Data(repeating: 0, count: NoctwebDataV2.publisherSignatureBytes)
         )
-        let draft = NoctwebDataRecordGetRequestV1(
+        let draft = NoctwebDataRecordGetRequestV2(
             databaseID: origin.databaseID,
             collection: collection,
             recordID: recordID,
@@ -512,8 +565,8 @@ final class NoctwebDataStoreTests: XCTestCase {
                 actorID: origin.publisherID,
                 nonce: nonce,
                 expiresAt: expiresAt,
-                signature: try publisher.signature(
-                    for: NoctwebDataTranscriptV1.getRecord(draft)
+                signature: try publisher.sign(
+                    NoctwebDataTranscriptV2.getRecord(draft)
                 )
             )
         )
@@ -527,17 +580,17 @@ final class NoctwebDataStoreTests: XCTestCase {
         ownerAccountID: String? = nil,
         revision: UInt64
     ) throws -> Data {
-        let keyMaterial = Data(repeating: 0xA7, count: NoctwebDataV1.payloadKeyBytes)
-        var keyIDMaterial = Data("org.noctweave.noctweb/payload-key-id/v1".utf8)
+        let keyMaterial = Data(repeating: 0xA7, count: NoctwebDataV2.payloadKeyBytes)
+        var keyIDMaterial = Data("org.noctweave.noctweb/payload-key-id/v2".utf8)
         keyIDMaterial.append(0)
         keyIDMaterial.append(keyMaterial)
-        let keyID = Data(SHA256.hash(data: keyIDMaterial))
+        let keyID = Data(SHA384.hash(data: keyIDMaterial))
         var nonceMaterial = Data(databaseID.utf8)
         nonceMaterial.append(Data(collection.utf8))
         nonceMaterial.append(Data(recordID.utf8))
         nonceMaterial.append(plaintext)
-        let nonce = Data(SHA256.hash(data: nonceMaterial).prefix(NoctwebDataV1.payloadNonceBytes))
-        let aad = NoctwebDataTranscriptV1.encryptedPayloadAAD(
+        let nonce = Data(SHA256.hash(data: nonceMaterial).prefix(NoctwebDataV2.payloadNonceBytes))
+        let aad = NoctwebDataTranscriptV2.encryptedPayloadAAD(
             databaseID: databaseID,
             collection: collection,
             recordID: recordID,
@@ -551,7 +604,7 @@ final class NoctwebDataStoreTests: XCTestCase {
             nonce: AES.GCM.Nonce(data: nonce),
             authenticating: aad
         )
-        let envelope = NoctwebDataEncryptedPayloadV1(
+        let envelope = NoctwebDataEncryptedPayloadV2(
             keyID: keyID,
             nonce: nonce,
             ciphertext: sealed.ciphertext + sealed.tag
@@ -565,18 +618,18 @@ final class NoctwebDataStoreTests: XCTestCase {
         databaseID: String,
         privateKey: Data,
         publicKey: Data
-    ) throws -> NoctwebDataAccountRegisterRequestV1 {
-        let accountID = NoctwebDataAccountRegisterRequestV1.accountID(
+    ) throws -> NoctwebDataAccountRegisterRequestV2 {
+        let accountID = NoctwebDataAccountRegisterRequestV2.accountID(
             databaseID: databaseID,
             publicKey: publicKey
         )
-        let key = Data(repeating: 7, count: NoctwebDataV1.idempotencyKeyBytes)
-        let draft = NoctwebDataAccountRegisterRequestV1(
+        let key = Data(repeating: 7, count: NoctwebDataV2.idempotencyKeyBytes)
+        let draft = NoctwebDataAccountRegisterRequestV2(
             databaseID: databaseID,
             accountID: accountID,
             accountSigningPublicKey: publicKey,
             idempotencyKey: key,
-            signature: Data(repeating: 0, count: NoctwebDataV1.accountSignatureBytes)
+            signature: Data(repeating: 0, count: NoctwebDataV2.accountSignatureBytes)
         )
         return .init(
             databaseID: databaseID,
@@ -584,9 +637,10 @@ final class NoctwebDataStoreTests: XCTestCase {
             accountSigningPublicKey: publicKey,
             idempotencyKey: key,
             signature: try OQSSignatureVerifier.shared.signThrowing(
-                data: NoctwebDataTranscriptV1.registerAccount(draft),
+                data: NoctwebDataTranscriptV2.registerAccount(draft),
                 privateKey: privateKey,
-                publicKey: publicKey
+                publicKey: publicKey,
+                algorithm: NoctwebDataV2.signingAlgorithm
             )
         )
     }

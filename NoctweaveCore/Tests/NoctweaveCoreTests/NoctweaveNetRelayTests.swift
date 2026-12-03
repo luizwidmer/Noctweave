@@ -114,8 +114,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         defer {
             try? FileManager.default.removeItem(at: directory)
         }
-        let signingKey =
-            RelayNoctwebHostStore.generateSigningPrivateKey()
+        let signingKey = try
+            MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let payload = Data("native hosted capsule".utf8)
         let releaseCapability = Data(repeating: 0x7A, count: 32)
         let objectID =
@@ -133,7 +133,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
 
         let first = try RelayNoctwebHostStore(
             directoryURL: directory,
-            signingPrivateKeyData: signingKey
+            signingKey: signingKey
         )
         try first.load()
         let receipt = try first.put(
@@ -142,17 +142,24 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         XCTAssertTrue(receipt.isSignatureValid)
         let suffix = NoctwebRelaySuffixV1(rawValue: ".native")!
-        let binding = NoctweaveNetHostNameBindingRequestV1(
+        let publisherKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
+        let binding = try NoctweaveNetHostNameBindingRequestV2.signed(
             relaySuffix: suffix,
             siteLabel: "capsule",
             objectID: objectID,
-            publisherID:
-                "nwpub1_\(String(repeating: "b", count: 64))",
             headID:
-                "sha256:\(String(repeating: "c", count: 64))",
+                "sha384:\(String(repeating: "c", count: 96))",
             revision: 1,
             previousObjectID: nil,
-            idempotencyKey: Data(repeating: 0x2A, count: 32)
+            idempotencyKey: Data(repeating: 0x2A, count: 32),
+            publisherSigningPublicKey: publisherKey.publicKeyData,
+            hostSigningPublicKey: first.signingPublicKey,
+            sign: publisherKey.sign(_:)
+        )
+        let request = RelayRequest.bindNetHostName(binding)
+        XCTAssertEqual(
+            try NoctweaveCoder.decode(RelayRequest.self, from: NoctweaveCoder.encode(request)),
+            request
         )
         _ = try first.bindName(
             binding,
@@ -168,7 +175,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
 
         let reloaded = try RelayNoctwebHostStore(
             directoryURL: directory,
-            signingPrivateKeyData: signingKey
+            signingKey: signingKey
         )
         try reloaded.load()
         XCTAssertEqual(
@@ -214,8 +221,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         let objectID = NoctweaveNetHostPutRequest.objectID(for: payload)
         let store = try RelayNoctwebHostStore(
             directoryURL: directory,
-            signingPrivateKeyData:
-                RelayNoctwebHostStore.generateSigningPrivateKey()
+            signingKey:
+                MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
         try store.load()
         _ = try store.put(
@@ -249,8 +256,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
     func testNativeHostStorePrunesExpiredNameBindings() throws {
         let store = try RelayNoctwebHostStore(
             directoryURL: nil,
-            signingPrivateKeyData:
-                RelayNoctwebHostStore.generateSigningPrivateKey()
+            signingKey:
+                MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
         try store.load()
         let payload = Data("short-lived capsule".utf8)
@@ -269,18 +276,20 @@ final class NoctweaveNetRelayTests: XCTestCase {
             now: start
         )
         let suffix = NoctwebRelaySuffixV1(rawValue: ".expiry")!
+        let publisherKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         _ = try store.bindName(
-            NoctweaveNetHostNameBindingRequestV1(
+            try NoctweaveNetHostNameBindingRequestV2.signed(
                 relaySuffix: suffix,
                 siteLabel: "brief",
                 objectID: objectID,
-                publisherID:
-                    "nwpub1_\(String(repeating: "d", count: 64))",
                 headID:
-                    "sha256:\(String(repeating: "e", count: 64))",
+                    "sha384:\(String(repeating: "e", count: 96))",
                 revision: 1,
                 previousObjectID: nil,
-                idempotencyKey: Data(repeating: 0x1C, count: 32)
+                idempotencyKey: Data(repeating: 0x1C, count: 32),
+                publisherSigningPublicKey: publisherKey.publicKeyData,
+                hostSigningPublicKey: store.signingPublicKey,
+                sign: publisherKey.sign(_:)
             ),
             now: start
         )
@@ -332,35 +341,50 @@ final class NoctweaveNetRelayTests: XCTestCase {
 
     func testHostingReceiptSignatureAndFetchBindingVerify() throws {
         let payload = Data("signed capsule".utf8)
-        let key = Curve25519.Signing.PrivateKey()
+        let key = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let storedAt = Date(timeIntervalSince1970: 1_700_000_000)
         let expiresAt = storedAt.addingTimeInterval(3_600)
-        let unsigned = NoctweaveNetHostingReceipt(
+        let unsigned = NoctweaveNetHostingReceiptV2(
             objectID: NoctweaveNetHostPutRequest.objectID(for: payload),
             byteCount: UInt64(payload.count),
             storedAt: storedAt,
             expiresAt: expiresAt,
-            signingPublicKey: key.publicKey.rawRepresentation,
-            signature: Data(repeating: 0, count: 64)
+            signingPublicKey: key.publicKeyData,
+            signature: Data()
         )
-        let receipt = NoctweaveNetHostingReceipt(
+        let receipt = NoctweaveNetHostingReceiptV2(
             objectID: unsigned.objectID,
             byteCount: unsigned.byteCount,
             storedAt: storedAt,
             expiresAt: expiresAt,
-            signingPublicKey: key.publicKey.rawRepresentation,
-            signature: try key.signature(for: unsigned.signingPayload)
+            signingPublicKey: key.publicKeyData,
+            signature: try key.sign(unsigned.signingPayload)
         )
         XCTAssertTrue(receipt.isSignatureValid)
         XCTAssertTrue(
             NoctweaveNetHostFetchResponse(receipt: receipt, payload: payload)
                 .isStructurallyValid
         )
+        let encoded = try NoctweaveCoder.encode(receipt)
+        var downgraded = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        downgraded["version"] = 1
+        XCTAssertThrowsError(try NoctweaveCoder.decode(
+            NoctweaveNetHostingReceiptV2.self,
+            from: JSONSerialization.data(withJSONObject: downgraded)
+        ))
+        downgraded.removeValue(forKey: "version")
+        downgraded["signatureAlgorithm"] = "Ed25519"
+        downgraded["signingPublicKey"] = Data(repeating: 1, count: 32).base64EncodedString()
+        downgraded["signature"] = Data(repeating: 2, count: 64).base64EncodedString()
+        XCTAssertThrowsError(try NoctweaveCoder.decode(
+            NoctweaveNetHostingReceiptV2.self,
+            from: JSONSerialization.data(withJSONObject: downgraded)
+        ))
     }
 
     func testMalformedHostingReceiptTranscriptFailsClosedWithoutTrapping() {
         let payload = Data("invalid receipt".utf8)
-        let receipt = NoctweaveNetHostingReceipt(
+        let receipt = NoctweaveNetHostingReceiptV2(
             objectID: NoctweaveNetHostPutRequest.objectID(for: payload),
             byteCount: UInt64(payload.count),
             storedAt: Date(timeIntervalSince1970: .nan),

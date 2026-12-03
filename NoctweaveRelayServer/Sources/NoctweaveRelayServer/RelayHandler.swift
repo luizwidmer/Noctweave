@@ -27,7 +27,7 @@ private struct AuthenticatedFederationPeer {
 
 private struct CuratedOutboundEndorsement {
     let endpoint: RelayEndpoint
-    let identity: SignedRelayIdentityClaimV1
+    let identity: SignedRelayIdentityClaimV2
 }
 
 private final class FederationAdmissionLimiter: @unchecked Sendable {
@@ -164,8 +164,8 @@ final class NoctwebNamespaceAdvertiser: @unchecked Sendable {
                 passthroughAllowedEndpoints:
                     passthroughAllowedEndpoints
             ).announceNoctwebNamespaceMutation(
-                .claimNoctwebNamespaceV1(
-                    NoctwebNamespaceClaimRequestV1(identity: identity)
+                .claimNoctwebNamespaceV2(
+                    NoctwebNamespaceClaimRequestV2(identity: identity)
                 ),
                 on: eventLoop
             )
@@ -420,7 +420,7 @@ final class RelayHandler: ChannelInboundHandler {
                             )
                         }
                     }
-                    let ledger = try NoctwebNamespaceLedgerV1(
+                    let ledger = try NoctwebNamespaceLedgerV2(
                         records: self.store.noctwebNamespaceRecords(
                             at: now
                         )
@@ -429,7 +429,7 @@ final class RelayHandler: ChannelInboundHandler {
                         federation: relayConfiguration.federation,
                         at: now
                     )
-                    let snapshot = try NoctwebNamespaceSnapshotV1.signed(
+                    let snapshot = try NoctwebNamespaceSnapshotV2.signed(
                         payload: payload,
                         by: self.relayIdentityRuntime.keyMaterial
                     )
@@ -462,7 +462,7 @@ final class RelayHandler: ChannelInboundHandler {
                 do {
                     let suffix = claim.identity.claim.noctwebSuffix!
                     func mutateClaim() throws -> (
-                        record: NoctwebNamespaceRecordV1?, changed: Bool
+                        record: NoctwebNamespaceRecordV2?, changed: Bool
                     ) {
                         let previous = store.noctwebNamespaceRecord(for: suffix)
                         try store.claimNoctwebNamespace(claim.identity)
@@ -470,7 +470,7 @@ final class RelayHandler: ChannelInboundHandler {
                         return (record, previous != record)
                     }
                     let mutation: (
-                        record: NoctwebNamespaceRecordV1?, changed: Bool
+                        record: NoctwebNamespaceRecordV2?, changed: Bool
                     )
                     if let configurationStore = relayConfigurationStore {
                         guard let accepted = try configurationStore.withUnchanged(
@@ -505,13 +505,13 @@ final class RelayHandler: ChannelInboundHandler {
                         .noctwebNamespaceRecord(record),
                         respondingTo: request
                     )
-                } catch NoctwebNamespaceLedgerErrorV1.suffixAlreadyOwned {
+                } catch NoctwebNamespaceLedgerErrorV2.suffixAlreadyOwned {
                     return .error(
                         "Noctweb suffix is already owned.",
                         code: .conflict,
                         respondingTo: request
                     )
-                } catch NoctwebNamespaceLedgerErrorV1.suffixTombstoned {
+                } catch NoctwebNamespaceLedgerErrorV2.suffixTombstoned {
                     return .error(
                         "Noctweb suffix is permanently tombstoned.",
                         code: .conflict,
@@ -597,7 +597,7 @@ final class RelayHandler: ChannelInboundHandler {
                     )
                 }
                 do {
-                    func mutateRotation() throws -> NoctwebNamespaceRecordV1? {
+                    func mutateRotation() throws -> NoctwebNamespaceRecordV2? {
                         try self.store.rotateNoctwebNamespace(
                             rotationRequest.rotation,
                             to: rotationRequest.newIdentity
@@ -606,7 +606,7 @@ final class RelayHandler: ChannelInboundHandler {
                             self.store.noctwebNamespaceRecord(for: $0)
                         }
                     }
-                    let retainedRecord: NoctwebNamespaceRecordV1?
+                    let retainedRecord: NoctwebNamespaceRecordV2?
                     if let configurationStore = self.relayConfigurationStore {
                         guard let accepted = try configurationStore.withUnchanged(
                             relayConfiguration,
@@ -797,7 +797,7 @@ final class RelayHandler: ChannelInboundHandler {
                         ),
                         hostSigningPublicKey: self.netHostStore?.signingPublicKey
                     )
-                    let delivery = try FederatedOpaqueRouteDeliveryV1.signed(
+                    let delivery = try FederatedOpaqueRouteDeliveryV2.signed(
                         sourceIdentity: sourceIdentity,
                         sourceKey: self.relayIdentityRuntime.keyMaterial,
                         destinationRelayID: forwarding.destinationRelayID,
@@ -1554,13 +1554,23 @@ final class RelayHandler: ChannelInboundHandler {
                     binding,
                     now: now
                 )
-                let resolution = try NoctweaveNetHostNameResolutionV1.signed(
+                let resolution = try NoctweaveNetHostNameResolutionV3.signed(
                     binding: stored,
                     updatedAt: now,
                     signer: relayIdentityRuntime.keyMaterial,
                     at: now
                 )
                 return success(.netHostNameResolution(resolution))
+            } catch NoctweaveNetHostStoreError.invalidRequest {
+                return failure(
+                    "Noctweb name publisher signature is invalid.",
+                    code: .invalidRequest
+                )
+            } catch NoctweaveNetHostStoreError.capacityExceeded {
+                return failure(
+                    "Host name capacity reached.",
+                    code: .capacity
+                )
             } catch NoctweaveNetHostStoreError.conflict {
                 return failure(
                     "Noctweb name conflicts with publisher continuity.",
@@ -1612,7 +1622,7 @@ final class RelayHandler: ChannelInboundHandler {
                         code: .notFound
                     )
                 }
-                let resolution = try NoctweaveNetHostNameResolutionV1.signed(
+                let resolution = try NoctweaveNetHostNameResolutionV3.signed(
                     binding: binding,
                     updatedAt: now,
                     signer: relayIdentityRuntime.keyMaterial,
@@ -1925,7 +1935,7 @@ final class RelayHandler: ChannelInboundHandler {
 
     private func firstLiveMatchingFederationEndpoint(
         _ candidates: ArraySlice<RelayEndpoint>,
-        identity: SignedRelayIdentityClaimV1,
+        identity: SignedRelayIdentityClaimV2,
         configuration: RelayConfiguration,
         requiredModule: String?,
         allowedKinds: Set<RelayKind>?,
@@ -1994,7 +2004,7 @@ final class RelayHandler: ChannelInboundHandler {
     }
 
     private func isAdmittedNamespaceClaim(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         configuration: RelayConfiguration,
         on eventLoop: EventLoop
     ) -> EventLoopFuture<Bool> {
@@ -2120,7 +2130,7 @@ final class RelayHandler: ChannelInboundHandler {
 
     private func curatedOutboundEndorsement(
         destination: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1,
+        expectedRelayID: RelayIdentityIDV2,
         requiredModule: String,
         allowedKinds: Set<RelayKind>,
         configuration: RelayConfiguration,
@@ -2172,7 +2182,7 @@ final class RelayHandler: ChannelInboundHandler {
         ).map { directories -> CuratedOutboundEndorsement? in
             var matches: [(
                 endpoint: RelayEndpoint,
-                identity: SignedRelayIdentityClaimV1,
+                identity: SignedRelayIdentityClaimV2,
                 coordinatorKey: Data
             )] = []
             for directory in directories {
@@ -2236,7 +2246,7 @@ final class RelayHandler: ChannelInboundHandler {
 
     private func authenticatedFederationPeer(
         destination: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1,
+        expectedRelayID: RelayIdentityIDV2,
         requiredModule: String,
         allowedKinds: Set<RelayKind>,
         configuration: RelayConfiguration,
@@ -2253,7 +2263,7 @@ final class RelayHandler: ChannelInboundHandler {
             )
         }
         let endpoint: EventLoopFuture<(
-            RelayEndpoint, SignedRelayIdentityClaimV1?
+            RelayEndpoint, SignedRelayIdentityClaimV2?
         )>
         if configuration.federation.mode == .manual {
             guard let configured = configuredManualCandidates(
@@ -2360,7 +2370,7 @@ final class RelayHandler: ChannelInboundHandler {
     }
 
     private func isAuthenticatedFederationMember(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         requiredModule: String,
         allowedKinds: Set<RelayKind>,
         configuration: RelayConfiguration,
@@ -2528,7 +2538,7 @@ final class RelayHandler: ChannelInboundHandler {
     private func isValidFederationPeerInfo(
         _ info: RelayInfo,
         endpoint: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1,
+        expectedRelayID: RelayIdentityIDV2,
         requiredModule: String,
         allowedKinds: Set<RelayKind>,
         configuration: RelayConfiguration

@@ -49,7 +49,7 @@ Main issues:
 - **Curated federation cannot use it as authority.** Curated universes require operator-selected trust roots, signed directories, and quorum rules. A public DHT can only be a bootstrap hint, not an allow-list replacement.
 
 Feasible uses:
-1. **Open federation bootstrap hints:** derive an infohash-like namespace from `noctweave-open-v1 || federationName`, query peers, then accept only ML-DSA-signed Noctweave relay records after HTTPS/WSS reachability checks.
+1. **Open federation bootstrap hints:** derive an infohash-like namespace from `noctweave-open-v2:<SHA-384 of the normalized federation name>`, query peers, then accept only ML-DSA-signed Noctweave relay records after HTTPS/WSS reachability checks.
 2. **Operator-only discovery:** relays and operator tooling may query the DHT.
    Ordinary messaging clients do not consume federation directories; they learn
    destination relays only from relationship-encrypted peer route sets.
@@ -123,20 +123,33 @@ Status: the signed-record primitive is implemented as `OpenFederationDHTRecord` 
 
 ```json
 {
-  "version": 1,
-  "namespace": "noctweave-open-v1:<federation-name-hash>",
-  "relayIdentity": "<ml-dsa-public-key-hash>",
-  "endpoint": "wss://relay.example.org",
-  "federationMode": "open",
+  "version": 2,
+  "namespace": "noctweave-open-v2:<lowercase SHA-384 federation-name hex>",
+  "relayIdentityDigest": "<lowercase SHA-384 discovery public-key hex>",
+  "endpoint": {
+    "host": "relay.example.org",
+    "port": 443,
+    "useTLS": true,
+    "transport": "websocket",
+    "tlsCertificateFingerprintSHA256": null,
+    "directorySigningPublicKey": null
+  },
   "federationName": "example-open-net",
   "issuedAt": "2026-06-24T00:00:00Z",
   "expiresAt": "2026-06-24T00:10:00Z",
-  "signatureAlgorithm": "ML-DSA-65",
-  "signature": "<base64>"
+  "relaySigningPublicKey": "<base64 ML-DSA-87 discovery public key>",
+  "signatureAlgorithm": "ML-DSA-87",
+  "signature": "<base64 ML-DSA-87 signature>"
 }
 ```
 
-The record is deliberately small and short-lived. Relays republish periodically; stale records are ignored. Discovery should be probabilistic and opportunistic, not a hard dependency for message delivery.
+The short-lived record uses a fresh discovery key independent from relay and
+directory identities. It signs canonical JSON after the
+`Noctweave/OpenFederationDHTRecord/v2` domain and a NUL byte. Relays republish
+periodically and discard stale records. The V2 namespace accepts only V2
+records. Publish new hints under that namespace and establish peer trust
+through the live V2 relay identity and the selected federation policy.
+Message delivery can continue without a DHT lookup.
 
 ## Safety Controls (required before enabling open mode in UI)
 - Signed relay advertisements (ML-DSA identity signing).

@@ -94,13 +94,14 @@ final class RelayCapabilitiesV2Tests: XCTestCase {
         ).makeInfo()
         let manifest = try XCTUnwrap(enabled.protocolCapabilities)
         let capability = try XCTUnwrap(
-            manifest.modules.first { $0.module == NoctwebDataV1.module }
+            manifest.modules.first { $0.module == NoctwebDataV2.module }
         )
         XCTAssertEqual(capability.status, .experimental)
-        XCTAssertEqual(capability.versions, [1])
+        XCTAssertEqual(capability.versions, [2])
+        XCTAssertFalse(manifest.supports(module: NoctwebDataV2.module, version: 1))
         XCTAssertEqual(
             capability.limits,
-            NoctwebDataV1.advertisedCapabilityLimits(databaseCreationEnabled: false)
+            NoctwebDataV2.advertisedCapabilityLimits(databaseCreationEnabled: false)
         )
 
         let creationEnabled = RelayConfiguration(
@@ -110,15 +111,15 @@ final class RelayCapabilitiesV2Tests: XCTestCase {
         ).makeInfo()
         XCTAssertEqual(
             creationEnabled.protocolCapabilities?.modules
-                .first { $0.module == NoctwebDataV1.module }?.limits,
-            NoctwebDataV1.advertisedCapabilityLimits(databaseCreationEnabled: true)
+                .first { $0.module == NoctwebDataV2.module }?.limits,
+            NoctwebDataV2.advertisedCapabilityLimits(databaseCreationEnabled: true)
         )
 
         let hostingOnly = RelayConfiguration(netHostEnabled: true).makeInfo()
         XCTAssertFalse(
             try XCTUnwrap(hostingOnly.protocolCapabilities).supports(
-                module: NoctwebDataV1.module,
-                version: 1
+                module: NoctwebDataV2.module,
+                version: 2
             )
         )
     }

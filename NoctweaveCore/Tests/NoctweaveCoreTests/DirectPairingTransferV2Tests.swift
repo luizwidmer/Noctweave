@@ -405,6 +405,6 @@ final class DirectPairingTransferV2Tests: XCTestCase {
             protection: .insecurePlaintextForTesting
         )
         try await store.save(state, replacing: nil)
-        return try HeadlessMessagingClient(stateStore: store, initialState: state)
+        return try HeadlessMessagingClient(legacyDirectFixtureStateStore: store, initialState: state)
     }
 }

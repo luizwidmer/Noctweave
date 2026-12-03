@@ -56,10 +56,7 @@ final class HeadlessOpaqueRouteSyncDurabilityTests: XCTestCase {
             1
         )
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: fixture.receiverStore,
-            displayName: "ignored after reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: fixture.receiverStore)
         let resumed = try await reopened.maintainRelationship(
             relationshipID: fixture.relationshipID,
             at: observedAt.addingTimeInterval(1)
@@ -102,10 +99,7 @@ final class HeadlessOpaqueRouteSyncDurabilityTests: XCTestCase {
         XCTAssertEqual(firstRoute.reassembler.pendingBundleCount, 1)
         XCTAssertGreaterThan(firstRoute.reassembler.bufferedPayloadBytes, 0)
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: fixture.receiverStore,
-            displayName: "ignored after reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: fixture.receiverStore)
         let reopenedRelationship = try await reopened.relationship(fixture.relationshipID)
         XCTAssertEqual(reopenedRelationship, afterFirstPage)
 
@@ -659,10 +653,7 @@ final class HeadlessOpaqueRouteSyncDurabilityTests: XCTestCase {
         XCTAssertEqual(blocked.localReceiveRoutes.first?.reassembler.pendingBundleCount, 0)
         XCTAssertEqual(blocked.localReceiveRoutes.first?.reassembler.bufferedPayloadBytes, 0)
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: fixture.receiverStore,
-            displayName: "ignored after blocked reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: fixture.receiverStore)
         let reopenedBlocked = try await reopened.relationship(fixture.relationshipID)
         var acceptedPolicy = reopenedBlocked.localPolicy
         XCTAssertEqual(acceptedPolicy.consent, .blocked)
@@ -886,11 +877,11 @@ final class HeadlessOpaqueRouteSyncDurabilityTests: XCTestCase {
                 server: server,
                 endpoint: endpoint,
                 sender: try HeadlessMessagingClient(
-                    stateStore: senderStore,
+                    legacyDirectFixtureStateStore: senderStore,
                     initialState: senderState
                 ),
                 receiver: try HeadlessMessagingClient(
-                    stateStore: receiverStore,
+                    legacyDirectFixtureStateStore: receiverStore,
                     initialState: receiverState
                 ),
                 receiverStore: receiverStore,

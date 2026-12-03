@@ -4,12 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELAY_DIR="$ROOT_DIR/NoctweaveRelayServer"
 PLATFORM="${NOCTWEAVE_CONTAINER_PLATFORM:-linux/amd64}"
+OPENSSL="${NOCTWEAVE_OPENSSL:-openssl}"
 
 if [[ "$PLATFORM" != linux/amd64 && "$PLATFORM" != linux/arm64 ]]; then
   echo "NOCTWEAVE_CONTAINER_PLATFORM must be linux/amd64 or linux/arm64." >&2
   exit 1
 fi
-for tool in docker trivy python3; do
+for tool in docker trivy python3 "$OPENSSL"; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Final-image release verification requires $tool." >&2
     exit 1
@@ -24,7 +25,7 @@ SCAN_DIR="${NOCTWEAVE_CONTAINER_SCAN_OUTPUT_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/no
 mkdir -p "$SCAN_DIR"
 SCAN_DIR="$(cd "$SCAN_DIR" && pwd)"
 echo "Final-image scan reports: $SCAN_DIR"
-rm -f "$SCAN_DIR/release-gate-complete"
+rm -f "$SCAN_DIR/release-gate-complete" "$SCAN_DIR/caddy-tls.txt" "$SCAN_DIR/caddy-cnsa2-tls.txt"
 for name in relay caddy coturn reticulum; do
   rm -f "$SCAN_DIR/$name.verified-image-id"
 done
@@ -54,9 +55,8 @@ cleanup() {
 trap cleanup EXIT
 trivy image --config "" --ignorefile "" --cache-dir "$SCAN_CACHE_DIR" --download-db-only
 
-# A local Go replacement appears as (devel) in the final binary, so Trivy
-# cannot report the upstream v3 advisories against it. Scan the exact upstream
-# module separately and fail if a new advisory needs a backport review.
+# Local Go replacements appear as (devel) in the final binary. Scan their
+# exact upstream versions separately so their advisories remain visible.
 trivy fs --config "" --ignorefile "" --ignore-unfixed=false \
   --cache-dir "$SCAN_CACHE_DIR" --skip-db-update --scanners vuln \
   --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --format json \
@@ -69,13 +69,16 @@ import sys
 
 report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 if report.get("SchemaVersion") != 2 or report.get("ArtifactType") != "filesystem":
-    raise SystemExit("Trivy did not scan the go-jose/v3 sentinel filesystem")
+    raise SystemExit("Trivy did not scan the patched Go modules' sentinel filesystem")
 results = [
     item for item in report.get("Results", [])
     if item.get("Target") == "go.mod" and item.get("Type") == "gomod"
 ]
 if len(results) != 1:
-    raise SystemExit("Trivy did not inspect the exact go-jose/v3 sentinel go.mod")
+    raise SystemExit("Trivy did not inspect the patched Go modules' sentinel go.mod")
+packages = {(pkg.get("Name"), pkg.get("Version")) for pkg in results[0].get("Packages", [])}
+if ("github.com/caddyserver/caddy/v2", "v2.11.9") not in packages:
+    raise SystemExit("Trivy did not record the exact upstream Caddy version")
 found = {
     finding.get("VulnerabilityID")
     for finding in results[0].get("Vulnerabilities", [])
@@ -84,6 +87,14 @@ found = {
 expected = {"CVE-2026-116585", "CVE-2026-116586", "CVE-2026-116587"}
 if found != expected:
     raise SystemExit(f"go-jose/v3 backport advisory set changed: {sorted(found)}")
+caddy_blockers = [
+    finding.get("VulnerabilityID")
+    for finding in results[0].get("Vulnerabilities", [])
+    if finding.get("PkgName") == "github.com/caddyserver/caddy/v2"
+    and finding.get("Severity") in {"HIGH", "CRITICAL"}
+]
+if caddy_blockers:
+    raise SystemExit(f"Caddy upstream high or critical vulnerabilities: {sorted(caddy_blockers)}")
 PY
 
 build_and_scan() {
@@ -130,6 +141,16 @@ build_and_scan() {
       exit 1
     fi
   fi
+  if [[ "$name" == coturn || "$name" == reticulum ]]; then
+    local sqlite_version="3.54.1-r0" sqlite_installed
+    sqlite_installed="$(docker run --rm --network none --platform "$PLATFORM" \
+      --entrypoint /sbin/apk "$image" list --installed sqlite-libs)"
+    if [[ "$sqlite_installed" != "sqlite-libs-$sqlite_version "* ]]; then
+      echo "Final $name must install the reviewed sqlite-libs $sqlite_version package." >&2
+      exit 1
+    fi
+    extra+=(--sqlite-version "$sqlite_version")
+  fi
   if [[ "$name" == caddy ]]; then
     local patch_file="$RELAY_DIR/CaddyPatches/go-jose-v3-rsa-limit.patch"
     python3 - "$patch_file" "$RELAY_DIR/Dockerfile.caddy-l4" <<'PY'
@@ -137,19 +158,28 @@ import hashlib
 import pathlib
 import sys
 
-expected = "fc9d4b847367eef5de2bd9574ec277211b3a4564ce0b14240f01c179f020d8ad"
-actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
-if actual != expected:
-    raise SystemExit(f"Caddy go-jose/v3 security backport digest changed: {actual}")
+patches = pathlib.Path(sys.argv[1]).parent
+for filename, expected in {
+    "go-jose-v3-rsa-limit.patch": "fc9d4b847367eef5de2bd9574ec277211b3a4564ce0b14240f01c179f020d8ad",
+    "go1.27.4-noctweave-cnsa2-tls.patch": "ef371445515e5333734a205b81967c36654ec605077bcc7681fc5c6d3eb5d17c",
+    "caddy-v2.11.9-noctweave-cnsa2-tls.patch": "e9510b9f18493c81131768ef0f64cab0fff21b2b8fde85dd14186a243435b2c0",
+}.items():
+    actual = hashlib.sha256((patches / filename).read_bytes()).hexdigest()
+    if actual != expected:
+        raise SystemExit(f"Caddy image patch digest changed for {filename}: {actual}")
 dockerfile = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
 for required in (
     "go mod download github.com/go-jose/go-jose/v3@v3.0.5",
     "patch --batch --fuzz=0 -p1 -d /opt/noctweave-go-jose-v3 < /tmp/go-jose-v3-rsa-limit.patch",
     "go test -count=1 . ./json ./cipher",
     "--replace github.com/go-jose/go-jose/v3=/opt/noctweave-go-jose-v3",
+    'test "$(go env GOVERSION)" = go1.27.4',
+    'patch --batch --fuzz=0 -p1 -d "$(go env GOROOT)" < /tmp/go-noctweave-cnsa2-tls.patch',
+    "patch --batch --fuzz=0 -p1 -d /opt/noctweave-caddy < /tmp/caddy-noctweave-cnsa2-tls.patch",
+    "--replace github.com/caddyserver/caddy/v2=/opt/noctweave-caddy",
 ):
     if required not in dockerfile:
-        raise SystemExit(f"Caddy Dockerfile lost the v3 backport step: {required}")
+        raise SystemExit(f"Caddy Dockerfile lost a reviewed patch step: {required}")
 PY
     docker run --rm --platform "$PLATFORM" --entrypoint /usr/bin/caddy \
       "$image" build-info > "$SCAN_DIR/caddy.build-info"
@@ -158,12 +188,13 @@ import pathlib
 import sys
 
 lines = [line.rstrip("\t ") for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
-expected = [
-    "dep\tgithub.com/go-jose/go-jose/v3\tv3.0.5",
-    "=>\t/opt/noctweave-go-jose-v3\t(devel)",
-]
-if not any(lines[index:index + 2] == expected for index in range(len(lines) - 1)):
-    raise SystemExit("Final Caddy binary lacks the verified local go-jose/v3 backport")
+for module, version, replacement in (
+    ("github.com/go-jose/go-jose/v3", "v3.0.5", "/opt/noctweave-go-jose-v3"),
+    ("github.com/caddyserver/caddy/v2", "v2.11.9", "/opt/noctweave-caddy"),
+):
+    expected = [f"dep\t{module}\t{version}", f"=>\t{replacement}\t(devel)"]
+    if not any(lines[index:index + 2] == expected for index in range(len(lines) - 1)):
+        raise SystemExit(f"Final Caddy binary lacks the verified source replacement for {module}")
 PY
     docker run --rm --platform "$PLATFORM" --entrypoint /usr/bin/caddy \
       --mount "type=bind,src=$RELAY_DIR/Caddyfile.layer4,dst=/audit/Caddyfile.layer4,readonly" \
@@ -174,23 +205,38 @@ PY
       > "$SCAN_DIR/caddy-adapted.json"
     python3 "$RELAY_DIR/CaddyPatches/check-caddy-routes.py" \
       < "$SCAN_DIR/caddy-adapted.json"
+    python3 "$ROOT_DIR/scripts/check-pq-tls-reference.py" --openssl "$OPENSSL" \
+      --caddy "$image_id" "$SCAN_DIR/caddy-adapted.json" --platform "$PLATFORM" \
+      | tee "$SCAN_DIR/caddy-tls.txt"
+    docker run --rm --network none --platform "$PLATFORM" --entrypoint /usr/bin/caddy \
+      --mount "type=bind,src=$RELAY_DIR/Caddyfile.cnsa2,dst=/audit/Caddyfile.cnsa2,readonly" \
+      --env RELAY_DOMAIN=relay.example.com \
+      --env RELAY_TLS_CERT_FILE=/audit/relay.pem \
+      --env RELAY_TLS_KEY_FILE=/audit/relay.key \
+      --env RELAY_HTTP_UPSTREAM=127.0.0.1:9340 \
+      "$image" adapt --config /audit/Caddyfile.cnsa2 --adapter caddyfile \
+      > "$SCAN_DIR/caddy-cnsa2-adapted.json"
+    python3 "$ROOT_DIR/scripts/check-pq-tls-reference.py" --openssl "$OPENSSL" \
+      --caddy "$image_id" "$SCAN_DIR/caddy-cnsa2-adapted.json" --platform "$PLATFORM" --strict \
+      | tee "$SCAN_DIR/caddy-cnsa2-tls.txt"
     extra+=(
       --language-type gobinary --language-target usr/bin/caddy
-      --required-package github.com/caddyserver/caddy/v2@v2.11.7
-      --required-package github.com/mholt/caddy-l4@v0.1.2
-      --required-package github.com/go-jose/go-jose/v4@v4.1.6
-      --required-package github.com/go-chi/chi/v5@v5.4.0
-      --required-package golang.org/x/net@v0.62.0
+      --required-package stdlib@v1.27.4
+      --required-package github.com/mholt/caddy-l4@v0.1.3
+      --required-package github.com/go-jose/go-jose/v4@v4.1.9
+      --required-package github.com/go-chi/chi/v5@v5.5.0
+      --required-package github.com/klauspost/compress@v1.20.5
+      --required-package golang.org/x/net@v0.63.0
     )
   elif [[ "$name" == reticulum ]]; then
     extra+=(
       --language-type python-pkg
       --required-package cffi@2.1.1
-      --required-package cryptography@50.0.2
+      --required-package cryptography@51.0.0
       --required-package msgpack@1.2.4
       --required-package pycparser@3.12
       --required-package pyserial@3.5
-      --required-package rns@1.5.7
+      --required-package rns@1.6.2
     )
   fi
   if [[ "$name" == relay ]]; then

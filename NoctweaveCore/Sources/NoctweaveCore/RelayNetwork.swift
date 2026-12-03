@@ -132,11 +132,7 @@ enum RelayNetworkTransport {
         guard endpoint.useTLS else {
             return .tcp
         }
-        let tls = NWProtocolTLS.Options()
-        sec_protocol_options_set_min_tls_protocol_version(
-            tls.securityProtocolOptions,
-            .TLSv12
-        )
+        let tls = makeTLSOptions()
         if endpoint.tlsCertificateFingerprintSHA256 != nil || observedLeafCertificateSHA256 != nil {
             #if canImport(Security) && canImport(CryptoKit)
             sec_protocol_options_set_verify_block(
@@ -165,17 +161,19 @@ enum RelayNetworkTransport {
     }
 
     private static func makeServerTLSOptions(configuration: RelayConfiguration) throws -> NWProtocolTLS.Options {
-        let options = NWProtocolTLS.Options()
-        sec_protocol_options_set_min_tls_protocol_version(
-            options.securityProtocolOptions,
-            .TLSv12
-        )
+        let options = makeTLSOptions()
         sec_protocol_options_set_peer_authentication_required(
             options.securityProtocolOptions,
             false
         )
         let identity = try loadIdentity(configuration: configuration)
         sec_protocol_options_set_local_identity(options.securityProtocolOptions, identity)
+        return options
+    }
+
+    private static func makeTLSOptions() -> NWProtocolTLS.Options {
+        let options = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(options.securityProtocolOptions, .TLSv13)
         return options
     }
 

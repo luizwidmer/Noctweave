@@ -20,9 +20,10 @@ enum RelayModuleID: String, Codable, CaseIterable {
 
     var currentVersion: Int {
         switch self {
+        case .noctwebData: return NoctwebDataV2.version
         case .core, .opaqueRoute, .rendezvousTransport: return 2
         case .blobs, .federation, .federationForward, .openDiscovery,
-             .netPassthrough, .netHost, .noctwebData, .realtimeRoute, .sharedLog,
+             .netPassthrough, .netHost, .realtimeRoute, .sharedLog,
              .ephemeralPresence, .mediaBlobs, .pairingLobby, .iceService: return 1
         }
     }
@@ -113,12 +114,12 @@ enum RelayRequestBody: Equatable {
     case fetchAttachment(FetchAttachmentRequest)
     case registerFederationNode(FederationNodeRegistrationRequest)
     case listFederationNodes(ListFederationNodesRequest)
-    case getNoctwebNamespaceSnapshot(NoctwebNamespaceSnapshotRequestV1)
-    case claimNoctwebNamespace(NoctwebNamespaceClaimRequestV1)
-    case rotateNoctwebNamespace(NoctwebNamespaceRotationRequestV1)
-    case releaseNoctwebNamespace(NoctwebNamespaceReleaseV1)
+    case getNoctwebNamespaceSnapshot(NoctwebNamespaceSnapshotRequestV2)
+    case claimNoctwebNamespace(NoctwebNamespaceClaimRequestV2)
+    case rotateNoctwebNamespace(NoctwebNamespaceRotationRequestV2)
+    case releaseNoctwebNamespace(NoctwebNamespaceReleaseV2)
     case forwardOpaqueRoute(FederatedOpaqueRouteForwardRequestV1)
-    case deliverOpaqueRoute(FederatedOpaqueRouteDeliveryV1)
+    case deliverOpaqueRoute(FederatedOpaqueRouteDeliveryV2)
     case getFederatedNetHostObject(FederatedNetHostReadRequestV1)
     case resolveFederatedNetHostName(
         FederatedNetHostNameReadRequestV1
@@ -127,17 +128,17 @@ enum RelayRequestBody: Equatable {
     case listDHTRecords(ListOpenFederationDHTRecordsRequest)
     case netPassthrough(NoctweaveNetPassthroughRequest)
     case putNetHostObject(NoctweaveNetHostPutRequest)
-    case bindNetHostName(NoctweaveNetHostNameBindingRequestV1)
+    case bindNetHostName(NoctweaveNetHostNameBindingRequestV2)
     case getNetHostObject(NoctweaveNetHostObjectRequest)
     case resolveNetHostName(NoctweaveNetHostNameRequestV1)
     case hasNetHostObject(NoctweaveNetHostObjectRequest)
     case releaseNetHostObject(NoctweaveNetHostReleaseRequest)
-    case createNoctwebDatabase(NoctwebDataDatabaseCreateRequestV1)
-    case registerNoctwebAccount(NoctwebDataAccountRegisterRequestV1)
-    case putNoctwebRecord(NoctwebDataRecordPutRequestV1)
-    case getNoctwebRecord(NoctwebDataRecordGetRequestV1)
-    case listNoctwebRecords(NoctwebDataRecordListRequestV1)
-    case deleteNoctwebRecord(NoctwebDataRecordDeleteRequestV1)
+    case createNoctwebDatabase(NoctwebDataDatabaseCreateRequestV2)
+    case registerNoctwebAccount(NoctwebDataAccountRegisterRequestV2)
+    case putNoctwebRecord(NoctwebDataRecordPutRequestV2)
+    case getNoctwebRecord(NoctwebDataRecordGetRequestV2)
+    case listNoctwebRecords(NoctwebDataRecordListRequestV2)
+    case deleteNoctwebRecord(NoctwebDataRecordDeleteRequestV2)
     case createRealtimeRoute(RealtimeRouteCreateRequestV1)
     case appendRealtimeRoute(RealtimeRouteAppendRequestV1)
     case subscribeRealtimeRoute(RealtimeRouteSubscribeRequestV1)
@@ -204,12 +205,12 @@ enum RelayRequestBody: Equatable {
             return .init(module: .netHost, version: 1, method: .resolve)
         case .hasNetHostObject: return .init(module: .netHost, version: 1, method: .has)
         case .releaseNetHostObject: return .init(module: .netHost, version: 1, method: .release)
-        case .createNoctwebDatabase: return .init(module: .noctwebData, version: 1, method: .create)
-        case .registerNoctwebAccount: return .init(module: .noctwebData, version: 1, method: .register)
-        case .putNoctwebRecord: return .init(module: .noctwebData, version: 1, method: .put)
-        case .getNoctwebRecord: return .init(module: .noctwebData, version: 1, method: .get)
-        case .listNoctwebRecords: return .init(module: .noctwebData, version: 1, method: .list)
-        case .deleteNoctwebRecord: return .init(module: .noctwebData, version: 1, method: .delete)
+        case .createNoctwebDatabase: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .create)
+        case .registerNoctwebAccount: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .register)
+        case .putNoctwebRecord: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .put)
+        case .getNoctwebRecord: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .get)
+        case .listNoctwebRecords: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .list)
+        case .deleteNoctwebRecord: return .init(module: .noctwebData, version: NoctwebDataV2.version, method: .delete)
         case .createRealtimeRoute: return .init(module: .realtimeRoute, version: 1, method: .create)
         case .appendRealtimeRoute: return .init(module: .realtimeRoute, version: 1, method: .append)
         case .subscribeRealtimeRoute: return .init(module: .realtimeRoute, version: 1, method: .subscribe)
@@ -268,25 +269,25 @@ enum RelayRequestBody: Equatable {
             return .listFederationNodes(try relayDecodeExact(ListFederationNodesRequest.self, from: decoder, keys: ["mode", "federationName", "onlyHealthy", "maxStalenessSeconds", "requireSignedSnapshot"]))
         case (.federation, .namespace):
             return .getNoctwebNamespaceSnapshot(try relayDecodeExact(
-                NoctwebNamespaceSnapshotRequestV1.self,
+                NoctwebNamespaceSnapshotRequestV2.self,
                 from: decoder,
                 keys: ["version", "federationMode", "federationName"]
             ))
         case (.federation, .claim):
             return .claimNoctwebNamespace(try relayDecodeExact(
-                NoctwebNamespaceClaimRequestV1.self,
+                NoctwebNamespaceClaimRequestV2.self,
                 from: decoder,
                 keys: ["identity"]
             ))
         case (.federation, .rotate):
             return .rotateNoctwebNamespace(try relayDecodeExact(
-                NoctwebNamespaceRotationRequestV1.self,
+                NoctwebNamespaceRotationRequestV2.self,
                 from: decoder,
                 keys: ["rotation", "newIdentity"]
             ))
         case (.federation, .release):
             return .releaseNoctwebNamespace(try relayDecodeExact(
-                NoctwebNamespaceReleaseV1.self,
+                NoctwebNamespaceReleaseV2.self,
                 from: decoder,
                 keys: [
                     "version",
@@ -306,7 +307,7 @@ enum RelayRequestBody: Equatable {
             ))
         case (.federationForward, .deliver):
             return .deliverOpaqueRoute(try relayDecodeExact(
-                FederatedOpaqueRouteDeliveryV1.self,
+                FederatedOpaqueRouteDeliveryV2.self,
                 from: decoder,
                 keys: [
                     "version",
@@ -349,21 +350,7 @@ enum RelayRequestBody: Equatable {
                 keys: ["objectID", "payload", "ttlSeconds", "releaseCapabilityDigest", "idempotencyKey"]
             ))
         case (.netHost, .bind):
-            return .bindNetHostName(try relayDecodeExact(
-                NoctweaveNetHostNameBindingRequestV1.self,
-                from: decoder,
-                keys: [
-                    "version",
-                    "relaySuffix",
-                    "siteLabel",
-                    "objectID",
-                    "publisherID",
-                    "headID",
-                    "revision",
-                    "previousObjectID",
-                    "idempotencyKey"
-                ]
-            ))
+            return .bindNetHostName(try NoctweaveNetHostNameBindingRequestV2(from: decoder))
         case (.netHost, .get):
             return .getNetHostObject(try relayDecodeExact(
                 NoctweaveNetHostObjectRequest.self,
@@ -389,17 +376,17 @@ enum RelayRequestBody: Equatable {
                 keys: ["objectID", "releaseCapability"]
             ))
         case (.noctwebData, .create):
-            return .createNoctwebDatabase(try relayDecodeSingle(NoctwebDataDatabaseCreateRequestV1.self, from: decoder, key: "request"))
+            return .createNoctwebDatabase(try relayDecodeSingle(NoctwebDataDatabaseCreateRequestV2.self, from: decoder, key: "request"))
         case (.noctwebData, .register):
-            return .registerNoctwebAccount(try relayDecodeSingle(NoctwebDataAccountRegisterRequestV1.self, from: decoder, key: "request"))
+            return .registerNoctwebAccount(try relayDecodeSingle(NoctwebDataAccountRegisterRequestV2.self, from: decoder, key: "request"))
         case (.noctwebData, .put):
-            return .putNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordPutRequestV1.self, from: decoder, key: "request"))
+            return .putNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordPutRequestV2.self, from: decoder, key: "request"))
         case (.noctwebData, .get):
-            return .getNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordGetRequestV1.self, from: decoder, key: "request"))
+            return .getNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordGetRequestV2.self, from: decoder, key: "request"))
         case (.noctwebData, .list):
-            return .listNoctwebRecords(try relayDecodeSingle(NoctwebDataRecordListRequestV1.self, from: decoder, key: "request"))
+            return .listNoctwebRecords(try relayDecodeSingle(NoctwebDataRecordListRequestV2.self, from: decoder, key: "request"))
         case (.noctwebData, .delete):
-            return .deleteNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordDeleteRequestV1.self, from: decoder, key: "request"))
+            return .deleteNoctwebRecord(try relayDecodeSingle(NoctwebDataRecordDeleteRequestV2.self, from: decoder, key: "request"))
         case (.realtimeRoute, .create):
             return .createRealtimeRoute(try relayDecodeSingle(RealtimeRouteCreateRequestV1.self, from: decoder, key: "request", nestedKeys: ["routeCapability", "appendCapability", "readCapability", "expiresAt"]))
         case (.realtimeRoute, .append):
@@ -593,31 +580,7 @@ enum RelayRequestBody: Equatable {
             try container.encode(value.releaseCapabilityDigest, forKey: relayWireKey("releaseCapabilityDigest"))
             try container.encode(value.idempotencyKey, forKey: relayWireKey("idempotencyKey"))
         case .bindNetHostName(let value):
-            try container.encode(value.version, forKey: relayWireKey("version"))
-            try container.encode(
-                value.relaySuffix,
-                forKey: relayWireKey("relaySuffix")
-            )
-            try container.encode(
-                value.siteLabel,
-                forKey: relayWireKey("siteLabel")
-            )
-            try container.encode(value.objectID, forKey: relayWireKey("objectID"))
-            try container.encode(
-                value.publisherID,
-                forKey: relayWireKey("publisherID")
-            )
-            try relayEncodeOptional(value.headID, key: "headID", into: &container)
-            try container.encode(value.revision, forKey: relayWireKey("revision"))
-            try relayEncodeOptional(
-                value.previousObjectID,
-                key: "previousObjectID",
-                into: &container
-            )
-            try container.encode(
-                value.idempotencyKey,
-                forKey: relayWireKey("idempotencyKey")
-            )
+            try value.encode(to: encoder)
         case .getNetHostObject(let value), .hasNetHostObject(let value):
             try container.encode(value.objectID, forKey: relayWireKey("objectID"))
         case .resolveNetHostName(let value):
@@ -730,28 +693,28 @@ struct RelayRequest: Codable, Equatable {
     static func fetchAttachment(_ value: FetchAttachmentRequest) -> RelayRequest { make(.fetchAttachment(value)) }
     static func registerFederationNode(_ value: FederationNodeRegistrationRequest) -> RelayRequest { make(.registerFederationNode(value)) }
     static func listFederationNodes(_ value: ListFederationNodesRequest) -> RelayRequest { make(.listFederationNodes(value)) }
-    static func getNoctwebNamespaceSnapshotV1(
-        _ value: NoctwebNamespaceSnapshotRequestV1
+    static func getNoctwebNamespaceSnapshotV2(
+        _ value: NoctwebNamespaceSnapshotRequestV2
     ) -> RelayRequest {
         make(.getNoctwebNamespaceSnapshot(value))
     }
-    static func claimNoctwebNamespaceV1(
-        _ value: NoctwebNamespaceClaimRequestV1
+    static func claimNoctwebNamespaceV2(
+        _ value: NoctwebNamespaceClaimRequestV2
     ) -> RelayRequest {
         make(.claimNoctwebNamespace(value))
     }
-    static func rotateNoctwebNamespaceV1(
-        _ value: NoctwebNamespaceRotationRequestV1
+    static func rotateNoctwebNamespaceV2(
+        _ value: NoctwebNamespaceRotationRequestV2
     ) -> RelayRequest {
         make(.rotateNoctwebNamespace(value))
     }
-    static func releaseNoctwebNamespaceV1(
-        _ value: NoctwebNamespaceReleaseV1
+    static func releaseNoctwebNamespaceV2(
+        _ value: NoctwebNamespaceReleaseV2
     ) -> RelayRequest {
         make(.releaseNoctwebNamespace(value))
     }
     static func forwardOpaqueRouteV1(_ value: FederatedOpaqueRouteForwardRequestV1) -> RelayRequest { make(.forwardOpaqueRoute(value)) }
-    static func deliverOpaqueRouteV1(_ value: FederatedOpaqueRouteDeliveryV1) -> RelayRequest { make(.deliverOpaqueRoute(value)) }
+    static func deliverOpaqueRouteV1(_ value: FederatedOpaqueRouteDeliveryV2) -> RelayRequest { make(.deliverOpaqueRoute(value)) }
     static func getFederatedNetHostObjectV1(_ value: FederatedNetHostReadRequestV1) -> RelayRequest { make(.getFederatedNetHostObject(value)) }
     static func resolveFederatedNetHostNameV1(
         _ value: FederatedNetHostNameReadRequestV1
@@ -763,7 +726,7 @@ struct RelayRequest: Codable, Equatable {
     static func netPassthrough(_ value: NoctweaveNetPassthroughRequest) -> RelayRequest { make(.netPassthrough(value)) }
     static func putNetHostObject(_ value: NoctweaveNetHostPutRequest) -> RelayRequest { make(.putNetHostObject(value)) }
     static func bindNetHostName(
-        _ value: NoctweaveNetHostNameBindingRequestV1,
+        _ value: NoctweaveNetHostNameBindingRequestV2,
         authToken: String? = nil
     ) -> RelayRequest {
         make(.bindNetHostName(value)).withAuthToken(authToken)
@@ -776,12 +739,12 @@ struct RelayRequest: Codable, Equatable {
     }
     static func hasNetHostObject(_ value: NoctweaveNetHostObjectRequest) -> RelayRequest { make(.hasNetHostObject(value)) }
     static func releaseNetHostObject(_ value: NoctweaveNetHostReleaseRequest) -> RelayRequest { make(.releaseNetHostObject(value)) }
-    static func createNoctwebDatabaseV1(_ value: NoctwebDataDatabaseCreateRequestV1) -> RelayRequest { make(.createNoctwebDatabase(value)) }
-    static func registerNoctwebAccountV1(_ value: NoctwebDataAccountRegisterRequestV1) -> RelayRequest { make(.registerNoctwebAccount(value)) }
-    static func putNoctwebRecordV1(_ value: NoctwebDataRecordPutRequestV1) -> RelayRequest { make(.putNoctwebRecord(value)) }
-    static func getNoctwebRecordV1(_ value: NoctwebDataRecordGetRequestV1) -> RelayRequest { make(.getNoctwebRecord(value)) }
-    static func listNoctwebRecordsV1(_ value: NoctwebDataRecordListRequestV1) -> RelayRequest { make(.listNoctwebRecords(value)) }
-    static func deleteNoctwebRecordV1(_ value: NoctwebDataRecordDeleteRequestV1) -> RelayRequest { make(.deleteNoctwebRecord(value)) }
+    static func createNoctwebDatabaseV2(_ value: NoctwebDataDatabaseCreateRequestV2) -> RelayRequest { make(.createNoctwebDatabase(value)) }
+    static func registerNoctwebAccountV2(_ value: NoctwebDataAccountRegisterRequestV2) -> RelayRequest { make(.registerNoctwebAccount(value)) }
+    static func putNoctwebRecordV2(_ value: NoctwebDataRecordPutRequestV2) -> RelayRequest { make(.putNoctwebRecord(value)) }
+    static func getNoctwebRecordV2(_ value: NoctwebDataRecordGetRequestV2) -> RelayRequest { make(.getNoctwebRecord(value)) }
+    static func listNoctwebRecordsV2(_ value: NoctwebDataRecordListRequestV2) -> RelayRequest { make(.listNoctwebRecords(value)) }
+    static func deleteNoctwebRecordV2(_ value: NoctwebDataRecordDeleteRequestV2) -> RelayRequest { make(.deleteNoctwebRecord(value)) }
     static func createRealtimeRouteV1(_ value: RealtimeRouteCreateRequestV1) -> RelayRequest { make(.createRealtimeRoute(value)) }
     static func appendRealtimeRouteV1(_ value: RealtimeRouteAppendRequestV1) -> RelayRequest { make(.appendRealtimeRoute(value)) }
     static func subscribeRealtimeRouteV1(_ value: RealtimeRouteSubscribeRequestV1) -> RelayRequest { make(.subscribeRealtimeRoute(value)) }
@@ -934,22 +897,22 @@ enum RelaySuccessBody: Equatable {
     case iceCredentials(RelayICECredentialsV1)
     case attachment(AttachmentChunk)
     case federationNodes(FederationNodesResponseBody)
-    case noctwebNamespaceSnapshot(NoctwebNamespaceSnapshotV1)
-    case noctwebNamespaceRecord(NoctwebNamespaceRecordV1)
+    case noctwebNamespaceSnapshot(NoctwebNamespaceSnapshotV2)
+    case noctwebNamespaceRecord(NoctwebNamespaceRecordV2)
     case dhtRecords([OpenFederationDHTRecord])
     case netPassthrough(NoctweaveNetPassthroughResponse)
-    case netHostReceipt(NoctweaveNetHostingReceipt)
+    case netHostReceipt(NoctweaveNetHostingReceiptV2)
     case netHostObject(NoctweaveNetHostFetchResponse)
     case federatedNetHostObject(FederatedNetHostObjectResponseV1)
-    case netHostNameResolution(NoctweaveNetHostNameResolutionV1)
+    case netHostNameResolution(NoctweaveNetHostNameResolutionV3)
     case federatedNetHostNameResolution(FederatedNetHostNameResponseV1)
     case netHostPresence(NoctweaveNetHostPresence)
     case netHostRelease(NoctweaveNetHostReleaseReceipt)
-    case noctwebDatabase(NoctwebDataDatabaseReceiptV1)
-    case noctwebAccount(NoctwebDataAccountReceiptV1)
-    case noctwebRecord(NoctwebDataRecordV1)
-    case noctwebRecords(NoctwebDataRecordListV1)
-    case noctwebDelete(NoctwebDataDeleteReceiptV1)
+    case noctwebDatabase(NoctwebDataDatabaseReceiptV2)
+    case noctwebAccount(NoctwebDataAccountReceiptV2)
+    case noctwebRecord(NoctwebDataRecordV2)
+    case noctwebRecords(NoctwebDataRecordListV2)
+    case noctwebDelete(NoctwebDataDeleteReceiptV2)
 
     func supports(_ binding: RelayOperationBinding) -> Bool {
         switch self {
@@ -1024,11 +987,11 @@ enum RelaySuccessBody: Equatable {
             )
         case .netHostPresence: return binding == .init(module: .netHost, version: 1, method: .has)
         case .netHostRelease: return binding == .init(module: .netHost, version: 1, method: .release)
-        case .noctwebDatabase: return binding == .init(module: .noctwebData, version: 1, method: .create)
-        case .noctwebAccount: return binding == .init(module: .noctwebData, version: 1, method: .register)
-        case .noctwebRecord: return binding.module == .noctwebData && binding.version == 1 && [.put, .get].contains(binding.method)
-        case .noctwebRecords: return binding == .init(module: .noctwebData, version: 1, method: .list)
-        case .noctwebDelete: return binding == .init(module: .noctwebData, version: 1, method: .delete)
+        case .noctwebDatabase: return binding == .init(module: .noctwebData, version: NoctwebDataV2.version, method: .create)
+        case .noctwebAccount: return binding == .init(module: .noctwebData, version: NoctwebDataV2.version, method: .register)
+        case .noctwebRecord: return binding.module == .noctwebData && binding.version == NoctwebDataV2.version && [.put, .get].contains(binding.method)
+        case .noctwebRecords: return binding == .init(module: .noctwebData, version: NoctwebDataV2.version, method: .list)
+        case .noctwebDelete: return binding == .init(module: .noctwebData, version: NoctwebDataV2.version, method: .delete)
         }
     }
 
@@ -1103,7 +1066,7 @@ enum RelaySuccessBody: Equatable {
             return .federationNodes(value)
         case (.federation, .namespace):
             return .noctwebNamespaceSnapshot(try relayDecodeSingle(
-                NoctwebNamespaceSnapshotV1.self,
+                NoctwebNamespaceSnapshotV2.self,
                 from: decoder,
                 key: "namespaceSnapshot"
             ))
@@ -1111,7 +1074,7 @@ enum RelaySuccessBody: Equatable {
              (.federation, .rotate),
              (.federation, .release):
             return .noctwebNamespaceRecord(try relayDecodeSingle(
-                NoctwebNamespaceRecordV1.self,
+                NoctwebNamespaceRecordV2.self,
                 from: decoder,
                 key: "namespaceRecord"
             ))
@@ -1125,7 +1088,7 @@ enum RelaySuccessBody: Equatable {
             ))
         case (.netHost, .put):
             return .netHostReceipt(try relayDecodeSingle(
-                NoctweaveNetHostingReceipt.self,
+                NoctweaveNetHostingReceiptV2.self,
                 from: decoder,
                 key: "receipt"
             ))
@@ -1143,7 +1106,7 @@ enum RelaySuccessBody: Equatable {
             ))
         case (.netHost, .bind), (.netHost, .resolve):
             return .netHostNameResolution(try relayDecodeSingle(
-                NoctweaveNetHostNameResolutionV1.self,
+                NoctweaveNetHostNameResolutionV3.self,
                 from: decoder,
                 key: "nameResolution"
             ))
@@ -1168,15 +1131,15 @@ enum RelaySuccessBody: Equatable {
                 key: "release"
             ))
         case (.noctwebData, .create):
-            return .noctwebDatabase(try relayDecodeSingle(NoctwebDataDatabaseReceiptV1.self, from: decoder, key: "database"))
+            return .noctwebDatabase(try relayDecodeSingle(NoctwebDataDatabaseReceiptV2.self, from: decoder, key: "database"))
         case (.noctwebData, .register):
-            return .noctwebAccount(try relayDecodeSingle(NoctwebDataAccountReceiptV1.self, from: decoder, key: "account"))
+            return .noctwebAccount(try relayDecodeSingle(NoctwebDataAccountReceiptV2.self, from: decoder, key: "account"))
         case (.noctwebData, .put), (.noctwebData, .get):
-            return .noctwebRecord(try relayDecodeSingle(NoctwebDataRecordV1.self, from: decoder, key: "record"))
+            return .noctwebRecord(try relayDecodeSingle(NoctwebDataRecordV2.self, from: decoder, key: "record"))
         case (.noctwebData, .list):
-            return .noctwebRecords(try relayDecodeSingle(NoctwebDataRecordListV1.self, from: decoder, key: "records"))
+            return .noctwebRecords(try relayDecodeSingle(NoctwebDataRecordListV2.self, from: decoder, key: "records"))
         case (.noctwebData, .delete):
-            return .noctwebDelete(try relayDecodeSingle(NoctwebDataDeleteReceiptV1.self, from: decoder, key: "deletion"))
+            return .noctwebDelete(try relayDecodeSingle(NoctwebDataDeleteReceiptV2.self, from: decoder, key: "deletion"))
         default:
             throw relayWireError(decoder, "Relay operation has no success body")
         }

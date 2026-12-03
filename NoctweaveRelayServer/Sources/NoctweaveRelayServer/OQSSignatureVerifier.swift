@@ -15,10 +15,36 @@ enum OQSSignatureVerifierError: RetryableRelayLocalError, Equatable {
 }
 
 final class OQSSignatureVerifier: @unchecked Sendable {
+    enum Algorithm: String {
+        case mlDSA65 = "ML-DSA-65"
+        case mlDSA87 = "ML-DSA-87"
+
+        var publicKeyBytes: Int {
+            switch self {
+            case .mlDSA65: 1_952
+            case .mlDSA87: 2_592
+            }
+        }
+
+        var privateKeyBytes: Int {
+            switch self {
+            case .mlDSA65: 4_032
+            case .mlDSA87: 4_896
+            }
+        }
+
+        var signatureBytes: Int {
+            switch self {
+            case .mlDSA65: 3_309
+            case .mlDSA87: 4_627
+            }
+        }
+    }
+
     static let shared = OQSSignatureVerifier()
-    static let mlDSA65PublicKeyBytes = 1_952
-    static let mlDSA65PrivateKeyBytes = 4_032
-    static let mlDSA65SignatureBytes = 3_309
+    static let mlDSA65PublicKeyBytes = Algorithm.mlDSA65.publicKeyBytes
+    static let mlDSA65PrivateKeyBytes = Algorithm.mlDSA65.privateKeyBytes
+    static let mlDSA65SignatureBytes = Algorithm.mlDSA65.signatureBytes
 
     private let lock = NSLock()
     private var didResolveRuntime = false
@@ -30,16 +56,29 @@ final class OQSSignatureVerifier: @unchecked Sendable {
         runtimeFunctions() != nil
     }
 
-    func verifyThrowing(signature: Data, data: Data, publicKey: Data) throws -> Bool {
-        guard signature.count == Self.mlDSA65SignatureBytes,
+    func isAvailable(for algorithm: Algorithm) -> Bool {
+        guard let runtime = runtimeFunctions(), let sig = runtime.newSignature(algorithm) else {
+            return false
+        }
+        runtime.freeSignature(sig)
+        return true
+    }
+
+    func verifyThrowing(
+        signature: Data,
+        data: Data,
+        publicKey: Data,
+        algorithm: Algorithm = .mlDSA65
+    ) throws -> Bool {
+        guard signature.count == algorithm.signatureBytes,
               !data.isEmpty,
-              publicKey.count == Self.mlDSA65PublicKeyBytes else {
+              publicKey.count == algorithm.publicKeyBytes else {
             return false
         }
         guard let runtime = runtimeFunctions() else {
             throw OQSSignatureVerifierError.runtimeUnavailable
         }
-        guard let sig = runtime.newSignature() else {
+        guard let sig = runtime.newSignature(algorithm) else {
             throw OQSSignatureVerifierError.operationUnavailable
         }
         defer { runtime.freeSignature(sig) }
@@ -60,16 +99,16 @@ final class OQSSignatureVerifier: @unchecked Sendable {
         return status == OQSRuntime.success
     }
 
-    func generateKeyPairThrowing() throws -> (privateKey: Data, publicKey: Data) {
+    func generateKeyPairThrowing(algorithm: Algorithm = .mlDSA65) throws -> (privateKey: Data, publicKey: Data) {
         guard let runtime = runtimeFunctions() else {
             throw OQSSignatureVerifierError.runtimeUnavailable
         }
-        guard let sig = runtime.newSignature() else {
+        guard let sig = runtime.newSignature(algorithm) else {
             throw OQSSignatureVerifierError.operationUnavailable
         }
         defer { runtime.freeSignature(sig) }
-        var publicKey = Data(count: Self.mlDSA65PublicKeyBytes)
-        var privateKey = Data(count: Self.mlDSA65PrivateKeyBytes)
+        var publicKey = Data(count: algorithm.publicKeyBytes)
+        var privateKey = Data(count: algorithm.privateKeyBytes)
         let status = publicKey.withUnsafeMutableBytes { publicKeyPtr in
             privateKey.withUnsafeMutableBytes { privateKeyPtr in
                 runtime.keypair(
@@ -85,21 +124,26 @@ final class OQSSignatureVerifier: @unchecked Sendable {
         return (privateKey, publicKey)
     }
 
-    func signThrowing(data: Data, privateKey: Data, publicKey: Data) throws -> Data {
+    func signThrowing(
+        data: Data,
+        privateKey: Data,
+        publicKey: Data,
+        algorithm: Algorithm = .mlDSA65
+    ) throws -> Data {
         guard !data.isEmpty,
-              privateKey.count == Self.mlDSA65PrivateKeyBytes,
-              publicKey.count == Self.mlDSA65PublicKeyBytes else {
+              privateKey.count == algorithm.privateKeyBytes,
+              publicKey.count == algorithm.publicKeyBytes else {
             throw OQSSignatureVerifierError.invalidLocalKeyMaterial
         }
         guard let runtime = runtimeFunctions() else {
             throw OQSSignatureVerifierError.runtimeUnavailable
         }
-        guard let sig = runtime.newSignature() else {
+        guard let sig = runtime.newSignature(algorithm) else {
             throw OQSSignatureVerifierError.operationUnavailable
         }
         defer { runtime.freeSignature(sig) }
-        var signature = Data(count: Self.mlDSA65SignatureBytes)
-        var signatureLength = Self.mlDSA65SignatureBytes
+        var signature = Data(count: algorithm.signatureBytes)
+        var signatureLength = algorithm.signatureBytes
         let status = signature.withUnsafeMutableBytes { signaturePtr in
             data.withUnsafeBytes { dataPtr in
                 privateKey.withUnsafeBytes { privateKeyPtr in
@@ -114,10 +158,9 @@ final class OQSSignatureVerifier: @unchecked Sendable {
                 }
             }
         }
-        guard status == OQSRuntime.success, signatureLength <= signature.count else {
+        guard status == OQSRuntime.success, signatureLength == algorithm.signatureBytes else {
             throw OQSSignatureVerifierError.operationUnavailable
         }
-        signature.count = signatureLength
         return signature
     }
 
@@ -160,7 +203,6 @@ private struct OQSRuntime {
     ) -> Int32
 
     static let success: Int32 = 0
-    private static let algorithm = "ML-DSA-65"
 
     private let handle: UnsafeMutableRawPointer
     private let oqsSigNew: OQSSigNewFn
@@ -185,8 +227,8 @@ private struct OQSRuntime {
         self.oqsSigVerify = verify
     }
 
-    func newSignature() -> UnsafeMutableRawPointer? {
-        Self.algorithm.withCString { algorithm in
+    func newSignature(_ algorithm: OQSSignatureVerifier.Algorithm) -> UnsafeMutableRawPointer? {
+        algorithm.rawValue.withCString { algorithm in
             oqsSigNew(algorithm)
         }
     }
@@ -271,6 +313,13 @@ private struct OQSRuntime {
     }
 
     private static func openLibraryHandle() -> UnsafeMutableRawPointer? {
+        if let configuredPath = ProcessInfo.processInfo.environment["NOCTWEAVE_LIBOQS_RUNTIME"] {
+            guard configuredPath.hasPrefix("/") else {
+                return nil
+            }
+            return dlopen(configuredPath, RTLD_NOW | RTLD_LOCAL)
+        }
+
         let candidates: [String]
         #if canImport(Darwin)
         candidates = [

@@ -32,25 +32,6 @@ private func requireExactPQGroupKeys<Key: CodingKey & CaseIterable>(
     }
 }
 
-private func requirePQGroupCredentialAlgorithms(
-    signingPublicKey: Data,
-    agreementPublicKey: Data
-) throws {
-    try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
-        signingPublicKey: signingPublicKey,
-        agreementPublicKey: agreementPublicKey
-    )
-}
-
-private func requirePQGroupCredentialAlgorithms(
-    _ credentials: [GroupProviderCredentialV2]
-) throws {
-    try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
-        signingPublicKey: credentials.first?.signingPublicKey ?? Data(),
-        agreementPublicKey: credentials.first?.agreementPublicKey ?? Data()
-    )
-}
-
 public enum NoctweavePQGroupExperimentalErrorV2: Error, Equatable {
     case invalidCredential
     case invalidMembership
@@ -74,8 +55,9 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
     public let memberHandle: GroupScopedMemberHandleV2
     public let credentialHandle: GroupScopedCredentialHandleV2
     public let admissionDigest: Data
-    public let signingKey: SigningKeyPair
-    public let agreementKey: AgreementKeyPair
+    public let signingKey: GroupSigningKeyPairV2
+    public let agreementKey: GroupAgreementKeyPairV2
+    public var selection: GroupProtocolSelectionV2 { signingKey.selection }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case groupId
@@ -91,8 +73,8 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
         memberHandle: GroupScopedMemberHandleV2,
         credentialHandle: GroupScopedCredentialHandleV2,
         admissionDigest: Data,
-        signingKey: SigningKeyPair,
-        agreementKey: AgreementKeyPair
+        signingKey: GroupSigningKeyPairV2,
+        agreementKey: GroupAgreementKeyPairV2
     ) {
         self.groupId = groupId
         self.memberHandle = memberHandle
@@ -100,6 +82,24 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
         self.admissionDigest = admissionDigest
         self.signingKey = signingKey
         self.agreementKey = agreementKey
+    }
+
+    init(
+        groupId: UUID,
+        memberHandle: GroupScopedMemberHandleV2,
+        credentialHandle: GroupScopedCredentialHandleV2,
+        admissionDigest: Data,
+        signingKey: SigningKeyPair,
+        agreementKey: AgreementKeyPair
+    ) {
+        self.init(
+            groupId: groupId,
+            memberHandle: memberHandle,
+            credentialHandle: credentialHandle,
+            admissionDigest: admissionDigest,
+            signingKey: GroupSigningKeyPairV2(archived: signingKey),
+            agreementKey: GroupAgreementKeyPairV2(archived: agreementKey)
+        )
     }
 
     public init(from decoder: Decoder) throws {
@@ -110,8 +110,8 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
             memberHandle: try values.decode(GroupScopedMemberHandleV2.self, forKey: .memberHandle),
             credentialHandle: try values.decode(GroupScopedCredentialHandleV2.self, forKey: .credentialHandle),
             admissionDigest: try values.decode(Data.self, forKey: .admissionDigest),
-            signingKey: try values.decode(SigningKeyPair.self, forKey: .signingKey),
-            agreementKey: try values.decode(AgreementKeyPair.self, forKey: .agreementKey)
+            signingKey: try values.decode(GroupSigningKeyPairV2.self, forKey: .signingKey),
+            agreementKey: try values.decode(GroupAgreementKeyPairV2.self, forKey: .agreementKey)
         )
         guard try isStructurallyValidThrowing else {
             throw DecodingError.dataCorrupted(
@@ -124,15 +124,17 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
     /// preserved; the nonthrowing wrapper remains available for diagnostics.
     public var isStructurallyValidThrowing: Bool {
         get throws {
-            guard memberHandle.isStructurallyValid,
+            guard let parameters = GroupExperimentalParameters(selection: selection),
+                  agreementKey.selection == selection,
+                  memberHandle.isStructurallyValid,
                   credentialHandle.isStructurallyValid,
-                  admissionDigest.count == 32 else {
+                  admissionDigest.count == parameters.digestBytes else {
                 return false
             }
-            guard try SigningKeyPair.isValidPublicKeyThrowing(signingKey.publicKeyData) else {
+            guard try parameters.signatureAlgorithm.isValidPublicKey(signingKey.publicKeyData) else {
                 return false
             }
-            return try AgreementKeyPair.isValidPublicKeyThrowing(agreementKey.publicKeyData)
+            return try parameters.agreementAlgorithm.isValidPublicKey(agreementKey.publicKeyData)
         }
     }
 
@@ -140,19 +142,6 @@ public struct LocalGroupCredentialV2: Codable, Equatable {
         (try? isStructurallyValidThrowing) == true
     }
 
-    public static func == (
-        lhs: LocalGroupCredentialV2,
-        rhs: LocalGroupCredentialV2
-    ) -> Bool {
-        lhs.groupId == rhs.groupId
-            && lhs.memberHandle == rhs.memberHandle
-            && lhs.credentialHandle == rhs.credentialHandle
-            && lhs.admissionDigest == rhs.admissionDigest
-            && lhs.signingKey.privateKeyData == rhs.signingKey.privateKeyData
-            && lhs.signingKey.publicKeyData == rhs.signingKey.publicKeyData
-            && lhs.agreementKey.privateKeyData == rhs.agreementKey.privateKeyData
-            && lhs.agreementKey.publicKeyData == rhs.agreementKey.publicKeyData
-    }
 }
 
 public enum NoctweavePQGroupCryptoActivationV2: String, Codable, Equatable {
@@ -184,12 +173,22 @@ public struct NoctweavePQGroupApplicationOpenV2: Codable, Equatable {
 /// Every private-key operation takes an explicit group-only credential.
 public struct NoctweavePQGroupExperimentalProviderV2 {
     public static let selection = GroupProtocolSelectionV2.currentExperimental
-    private static let stateVersion = 1
+    private let parameters: GroupExperimentalParameters
+    var runtimeSelection: GroupProtocolSelectionV2 { parameters.selection }
 
-    public init() {}
+    public init() {
+        self.init(parameters: .active)
+    }
+
+    init(parameters: GroupExperimentalParameters) {
+        self.parameters = parameters
+    }
 
     public func membership(from state: SignedGroupStateV2) throws -> GroupProviderMembershipV2 {
-        try membership(
+        guard state.selection == parameters.selection else {
+            throw NoctweavePQGroupExperimentalErrorV2.invalidMembership
+        }
+        return try membership(
             groupId: state.groupId,
             epoch: state.epoch,
             members: state.members,
@@ -203,7 +202,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         members: [GroupMemberV2],
         leaves: [GroupMemberCredentialV2]
     ) throws -> GroupProviderMembershipV2 {
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        try parameters.requireAlgorithms(
             signingPublicKey: leaves.first?.signingPublicKey ?? Data(),
             agreementPublicKey: leaves.first?.agreementPublicKey ?? Data()
         )
@@ -229,16 +228,17 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         let digestPayload = PQGroupMembershipDigestPayloadV2(
             groupId: groupId,
             epoch: epoch,
-            selection: Self.selection,
+            selection: parameters.selection,
             credentials: credentials
         )
         let membership = GroupProviderMembershipV2(
             groupId: groupId,
             epoch: epoch,
-            selection: Self.selection,
+            selection: parameters.selection,
             credentials: credentials,
             membershipDigest: try pqGroupDigest(
-                domain: "Noctweave/PQGroupExperimentalV2/membership",
+                parameters: parameters,
+                domain: "membership",
                 encoded: digestPayload
             )
         )
@@ -310,7 +310,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             groupId: membership.groupId,
             baseEpoch: 0,
             nextEpoch: 1,
-            selection: Self.selection,
+            selection: parameters.selection,
             currentMembershipDigest: nil,
             proposedMembershipDigest: membership.membershipDigest,
             authorCredentialHandle: localCredential.credentialHandle
@@ -365,7 +365,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             groupId: currentMembership.groupId,
             baseEpoch: currentMembership.epoch,
             nextEpoch: proposedMembership.epoch,
-            selection: Self.selection,
+            selection: parameters.selection,
             currentMembershipDigest: currentMembership.membershipDigest,
             proposedMembershipDigest: proposedMembership.membershipDigest,
             authorCredentialHandle: localCredential.credentialHandle
@@ -482,6 +482,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             throw NoctweavePQGroupExperimentalErrorV2.invalidApplicationEnvelope
         }
         var localState = try requireActiveState(state)
+        let parameters = try groupProviderParameters(for: localState.selection)
         try validateSignedBinding(localState, signedState: signedState)
         try validate(localCredential, in: try membership(from: signedState))
         guard localState.localCredentialHandle == localCredential.credentialHandle,
@@ -496,6 +497,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         }
         let bucketedSentAt = pqGroupBucketedDate(sentAt)
         let aad = try applicationAAD(
+            parameters: parameters,
             state: localState,
             senderCredentialHandle: localCredential.credentialHandle,
             eventId: eventId,
@@ -503,6 +505,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             sentAt: bucketedSentAt
         )
         let messageKey = deriveMessageKey(
+            parameters: parameters,
             chainKey: chain.sendChainKey,
             groupId: localState.groupId,
             epoch: localState.epoch,
@@ -527,6 +530,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         )
         chain = chain.advancingSend(
             nextKey: deriveNextChainKey(
+                parameters: parameters,
                 chainKey: chain.sendChainKey,
                 groupId: localState.groupId,
                 epoch: localState.epoch,
@@ -547,8 +551,10 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         signedState: SignedGroupStateV2
     ) throws -> NoctweavePQGroupApplicationOpenV2 {
         var localState = try requireActiveState(state)
+        let parameters = try groupProviderParameters(for: localState.selection)
         try validateSignedBinding(localState, signedState: signedState)
         guard envelope.isStructurallyValid,
+              envelope.selection == signedState.selection,
               envelope.groupId == signedState.groupId,
               envelope.epoch == signedState.epoch,
               envelope.transcriptHash == signedState.confirmedTranscriptHash,
@@ -574,6 +580,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             throw NoctweavePQGroupExperimentalErrorV2.counterExhausted
         }
         let aad = try applicationAAD(
+            parameters: parameters,
             state: localState,
             senderCredentialHandle: envelope.senderCredentialHandle,
             eventId: envelope.eventId,
@@ -581,6 +588,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             sentAt: envelope.sentAt
         )
         let messageKey = deriveMessageKey(
+            parameters: parameters,
             chainKey: chain.receiveChainKey,
             groupId: localState.groupId,
             epoch: localState.epoch,
@@ -605,6 +613,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         }
         chain = chain.advancingReceive(
             nextKey: deriveNextChainKey(
+                parameters: parameters,
                 chainKey: chain.receiveChainKey,
                 groupId: localState.groupId,
                 epoch: localState.epoch,
@@ -625,21 +634,24 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         localCredentialHandle: GroupScopedCredentialHandleV2
     ) throws -> GroupCryptoPreparedEpochV2 {
         guard proposal.isStructurallyValid,
+              proposal.selection == parameters.selection,
               proposedMembership.membershipDigest == proposal.proposedMembershipDigest,
               proposedMembership.epoch == proposal.nextEpoch,
               proposedMembership.groupId == proposal.groupId else {
             throw NoctweavePQGroupExperimentalErrorV2.invalidCommit
         }
         let epochSecret = pqGroupRandomData(count: 32)
-        let commitment = epochSecretCommitment(
+        let parameters = try groupProviderParameters(for: proposal.selection)
+        let commitment = Self.computeEpochSecretCommitment(
             epochSecret: epochSecret,
             groupId: proposal.groupId,
-            epoch: proposal.nextEpoch
+            epoch: proposal.nextEpoch,
+            parameters: parameters
         )
         var cores: [PQGroupEpochSecretPackageCoreV2] = []
         var entries: [PQGroupDestinationAdmissionDigestV2] = []
         for credential in proposedMembership.credentials {
-            let core = try makePackageCore(
+            let core = try sealEpochSecret(
                 proposal: proposal,
                 credential: credential,
                 epochSecret: epochSecret,
@@ -661,7 +673,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             throw NoctweavePQGroupExperimentalErrorV2.invalidCommit
         }
         let commitBytes = try NoctweaveCoder.encode(commit, sortedKeys: true)
-        let providerCommitDigest = Data(SHA256.hash(data: commitBytes))
+        let providerCommitDigest = parameters.digest(commitBytes)
         let welcomes = try cores.map { core in
             GroupWelcomePackage(
                 destination: core.destinationCredentialHandle,
@@ -698,16 +710,28 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         return prepared
     }
 
-    private func makePackageCore(
+    /// Seals an epoch secret using the exact algorithms named by its proposal.
+    func sealEpochSecret(
         proposal: GroupCryptoEpochProposalV2,
         credential: GroupProviderCredentialV2,
         epochSecret: Data,
         commitment: Data
     ) throws -> PQGroupEpochSecretPackageCoreV2 {
-        let kemOutput = try AgreementKeyPair.encapsulate(to: credential.agreementPublicKey)
+        let parameters = try epochPackageParameters(proposal: proposal, credential: credential)
+        guard epochSecret.count == 32,
+              commitment == Self.computeEpochSecretCommitment(
+                  epochSecret: epochSecret,
+                  groupId: proposal.groupId,
+                  epoch: proposal.nextEpoch,
+                  parameters: parameters
+              ) else {
+            throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
+        }
+        let kemOutput = try parameters.agreementAlgorithm.encapsulate(to: credential.agreementPublicKey)
         var sharedSecret = kemOutput.sharedSecret
         defer { sharedSecret.secureWipe() }
         let wrapKey = derivePackageKey(
+            parameters: parameters,
             sharedSecret: sharedSecret,
             proposal: proposal,
             credential: credential,
@@ -721,6 +745,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             epochSecretCommitment: commitment
         )
         let aad = try packageAAD(
+            parameters: parameters,
             proposal: proposal,
             destinationCredentialHandle: credential.credentialHandle,
             destinationAdmissionDigest: credential.admissionDigest,
@@ -763,7 +788,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         } catch {
             throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
         }
-        guard package.isStructurallyValid,
+        guard package.isStructurallyValid(digestBytes: parameters.digestBytes),
               package.core.groupId == membership.groupId,
               package.core.epoch == membership.epoch,
               package.core.destinationCredentialHandle == localCredential.credentialHandle,
@@ -776,10 +801,49 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
               entry.packageDigest == (try? packageDigest(package.core)) else {
             throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
         }
+        let epochSecret = try openEpochSecret(
+            package.core,
+            proposal: commit.proposal,
+            credential: credential,
+            commitment: commit.epochSecretCommitment,
+            privateKeyData: localCredential.agreementKey.privateKeyData
+        )
+        return try makeLocalState(
+            proposal: commit.proposal,
+            membership: membership,
+            localCredentialHandle: localCredential.credentialHandle,
+            epochSecret: epochSecret,
+            commitment: commit.epochSecretCommitment,
+            providerCommitDigest: acceptance.providerCommitDigest,
+            activation: .active,
+            signedCommitDigest: acceptance.signedCommitDigest,
+            acceptedTranscriptHash: acceptance.acceptedTranscriptHash
+        )
+    }
+
+    /// Opens only the package bound to this proposal and destination credential.
+    func openEpochSecret(
+        _ package: PQGroupEpochSecretPackageCoreV2,
+        proposal: GroupCryptoEpochProposalV2,
+        credential: GroupProviderCredentialV2,
+        commitment: Data,
+        privateKeyData: Data
+    ) throws -> Data {
+        let parameters = try epochPackageParameters(proposal: proposal, credential: credential)
+        guard package.isStructurallyValid(digestBytes: parameters.digestBytes),
+              package.groupId == proposal.groupId,
+              package.epoch == proposal.nextEpoch,
+              package.destinationCredentialHandle == credential.credentialHandle,
+              package.destinationAdmissionDigest == credential.admissionDigest,
+              commitment.count == parameters.digestBytes else {
+            throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
+        }
         var sharedSecret: Data
         do {
-            sharedSecret = try localCredential.agreementKey.decapsulate(
-                ciphertext: package.core.kemCiphertext
+            sharedSecret = try parameters.agreementAlgorithm.decapsulate(
+                ciphertext: package.kemCiphertext,
+                privateKeyData: privateKeyData,
+                publicKeyData: credential.agreementPublicKey
             )
         } catch CryptoError.invalidPayload {
             throw NoctweavePQGroupExperimentalErrorV2.authenticationFailed
@@ -790,21 +854,23 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         }
         defer { sharedSecret.secureWipe() }
         let wrapKey = derivePackageKey(
+            parameters: parameters,
             sharedSecret: sharedSecret,
-            proposal: commit.proposal,
+            proposal: proposal,
             credential: credential,
-            commitment: commit.epochSecretCommitment
+            commitment: commitment
         )
         let aad = try packageAAD(
-            proposal: commit.proposal,
+            parameters: parameters,
+            proposal: proposal,
             destinationCredentialHandle: credential.credentialHandle,
             destinationAdmissionDigest: credential.admissionDigest,
-            commitment: commit.epochSecretCommitment
+            commitment: commitment
         )
         let opened: Data
         do {
             opened = try CryptoBox.decrypt(
-                package.core.encryptedEpochSecret,
+                package.encryptedEpochSecret,
                 key: SymmetricKey(data: wrapKey),
                 authenticatedData: aad
             )
@@ -822,29 +888,39 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         } catch {
             throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
         }
-        guard plaintext.groupId == membership.groupId,
-              plaintext.epoch == membership.epoch,
-              plaintext.proposedMembershipDigest == membership.membershipDigest,
+        guard plaintext.groupId == proposal.groupId,
+              plaintext.epoch == proposal.nextEpoch,
+              plaintext.proposedMembershipDigest == proposal.proposedMembershipDigest,
               plaintext.epochSecret.count == 32,
-              plaintext.epochSecretCommitment == commit.epochSecretCommitment,
-              epochSecretCommitment(
+              plaintext.epochSecretCommitment == commitment,
+              Self.computeEpochSecretCommitment(
                   epochSecret: plaintext.epochSecret,
-                  groupId: membership.groupId,
-                  epoch: membership.epoch
-              ) == commit.epochSecretCommitment else {
+                  groupId: proposal.groupId,
+                  epoch: proposal.nextEpoch,
+                  parameters: parameters
+              ) == commitment else {
             throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
         }
-        return try makeLocalState(
-            proposal: commit.proposal,
-            membership: membership,
-            localCredentialHandle: localCredential.credentialHandle,
-            epochSecret: plaintext.epochSecret,
-            commitment: commit.epochSecretCommitment,
-            providerCommitDigest: acceptance.providerCommitDigest,
-            activation: .active,
-            signedCommitDigest: acceptance.signedCommitDigest,
-            acceptedTranscriptHash: acceptance.acceptedTranscriptHash
-        )
+        return plaintext.epochSecret
+    }
+
+    private func epochPackageParameters(
+        proposal: GroupCryptoEpochProposalV2,
+        credential: GroupProviderCredentialV2
+    ) throws -> GroupExperimentalParameters {
+        guard let parameters = GroupExperimentalParameters(selection: proposal.selection),
+              proposal.baseEpoch < UInt64.max,
+              proposal.nextEpoch == proposal.baseEpoch + 1,
+              proposal.proposedMembershipDigest.count == parameters.digestBytes,
+              (proposal.baseEpoch == 0
+                ? proposal.currentMembershipDigest == nil
+                : proposal.currentMembershipDigest?.count == parameters.digestBytes),
+              proposal.authorCredentialHandle.isStructurallyValid,
+              credential.credentialHandle.isStructurallyValid,
+              credential.admissionDigest.count == parameters.digestBytes else {
+            throw NoctweavePQGroupExperimentalErrorV2.invalidEpochPackage
+        }
+        return parameters
     }
 
     private func decodeAndValidateCommit(
@@ -854,7 +930,8 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         guard !bytes.isEmpty,
               bytes.count <= NoctweaveGroupArchitectureV2.maximumCommitBytes,
               acceptance.isStructurallyValid,
-              Data(SHA256.hash(data: bytes)) == acceptance.providerCommitDigest else {
+              acceptance.proposal.selection == parameters.selection,
+              parameters.digest(bytes) == acceptance.providerCommitDigest else {
             throw NoctweavePQGroupExperimentalErrorV2.invalidCommit
         }
         let commit: PQGroupEpochCommitV2
@@ -883,7 +960,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
                 PQGroupEpochSecretPackageV2.self,
                 from: welcome.bytes
             ),
-                package.isStructurallyValid,
+                package.isStructurallyValid(digestBytes: parameters.digestBytes),
                 package.core.destinationCredentialHandle == welcome.destination,
                 package.epochSecretCommitment == commit.epochSecretCommitment,
                 package.destinationPackageDigests == commit.destinationPackageDigests,
@@ -897,12 +974,16 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
     }
 
     private func validateMembership(_ membership: GroupProviderMembershipV2) throws {
-        try requirePQGroupCredentialAlgorithms(membership.credentials)
+        try parameters.requireAlgorithms(
+            signingPublicKey: membership.credentials.first?.signingPublicKey ?? Data(),
+            agreementPublicKey: membership.credentials.first?.agreementPublicKey ?? Data()
+        )
         guard membership.isStructurallyValid,
-              membership.selection == Self.selection,
+              membership.selection == parameters.selection,
               membership.credentials.count <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials,
               membership.membershipDigest == (try? pqGroupDigest(
-                  domain: "Noctweave/PQGroupExperimentalV2/membership",
+                  parameters: parameters,
+                  domain: "membership",
                   encoded: PQGroupMembershipDigestPayloadV2(
                       groupId: membership.groupId,
                       epoch: membership.epoch,
@@ -919,6 +1000,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         in membership: GroupProviderMembershipV2
     ) throws {
         guard try credential.isStructurallyValidThrowing,
+              credential.selection == membership.selection,
               credential.groupId == membership.groupId,
               let projectedCredential = membership.credentials.first(where: {
                   $0.credentialHandle == credential.credentialHandle
@@ -935,7 +1017,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         _ localState: PQGroupLocalCryptoStateV2,
         signedState: SignedGroupStateV2
     ) throws {
-        try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+        try parameters.requireAlgorithms(
             signingPublicKey: signedState.memberCredentials.first?.signingPublicKey ?? Data(),
             agreementPublicKey: signedState.memberCredentials.first?.agreementPublicKey ?? Data()
         )
@@ -943,8 +1025,8 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
               localState.activation == .active,
               signedState.groupId == localState.groupId,
               signedState.epoch == localState.epoch,
-              signedState.profile == Self.selection.profile,
-              signedState.cipherSuite == Self.selection.cipherSuite,
+              signedState.profile == parameters.selection.profile,
+              signedState.cipherSuite == parameters.selection.cipherSuite,
               signedState.commitDigest == localState.signedCommitDigest,
               signedState.confirmedTranscriptHash == localState.acceptedTranscriptHash,
               (try membership(from: signedState)).membershipDigest == localState.membershipDigest else {
@@ -963,7 +1045,9 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         signedCommitDigest: Data?,
         acceptedTranscriptHash: Data?
     ) throws -> GroupCryptoState {
+        let parameters = try groupProviderParameters(for: proposal.selection)
         let epochRoot = deriveEpochRoot(
+            parameters: parameters,
             epochSecret: epochSecret,
             groupId: proposal.groupId,
             epoch: proposal.nextEpoch,
@@ -979,6 +1063,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         }
         let chains = senderHandles.map { credentialHandle -> PQGroupSenderChainStateV2 in
             let senderRoot = deriveSenderRoot(
+                parameters: parameters,
                 epochRoot: epochRoot,
                 groupId: proposal.groupId,
                 epoch: proposal.nextEpoch,
@@ -994,9 +1079,9 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
             )
         }.sorted { $0.credentialHandle.rawValue < $1.credentialHandle.rawValue }
         let state = PQGroupLocalCryptoStateV2(
-            version: Self.stateVersion,
+            version: parameters.providerStateVersion,
             activation: activation,
-            selection: Self.selection,
+            selection: parameters.selection,
             groupId: proposal.groupId,
             epoch: proposal.nextEpoch,
             localCredentialHandle: localCredentialHandle,
@@ -1042,7 +1127,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
         }
         let bytes = try NoctweaveCoder.encode(localState, sortedKeys: true)
         let state = GroupCryptoState(
-            selection: Self.selection,
+            selection: parameters.selection,
             groupId: localState.groupId,
             epoch: localState.epoch,
             opaqueState: bytes
@@ -1055,7 +1140,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
 
     private func decodeState(_ state: GroupCryptoState) throws -> PQGroupLocalCryptoStateV2 {
         guard state.isStructurallyValid,
-              state.selection == Self.selection else {
+              state.selection == parameters.selection else {
             throw NoctweavePQGroupExperimentalErrorV2.invalidState
         }
         let decoded: PQGroupLocalCryptoStateV2
@@ -1078,12 +1163,14 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
 
     private func packageDigest(_ core: PQGroupEpochSecretPackageCoreV2) throws -> Data {
         try pqGroupDigest(
-            domain: "Noctweave/PQGroupExperimentalV2/destination-package",
+            parameters: parameters,
+            domain: "destination-package",
             encoded: core
         )
     }
 
     private func packageAAD(
+        parameters: GroupExperimentalParameters,
         proposal: GroupCryptoEpochProposalV2,
         destinationCredentialHandle: GroupScopedCredentialHandleV2,
         destinationAdmissionDigest: Data,
@@ -1091,7 +1178,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
     ) throws -> Data {
         try NoctweaveCoder.encode(
             PQGroupPackageAADV2(
-                domain: "Noctweave/PQGroupExperimentalV2/package-aad",
+                domain: parameters.providerDomain("package-aad"),
                 proposal: proposal,
                 destinationCredentialHandle: destinationCredentialHandle,
                 destinationAdmissionDigest: destinationAdmissionDigest,
@@ -1102,6 +1189,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
     }
 
     private func applicationAAD(
+        parameters: GroupExperimentalParameters,
         state: PQGroupLocalCryptoStateV2,
         senderCredentialHandle: GroupScopedCredentialHandleV2,
         eventId: UUID,
@@ -1110,9 +1198,9 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
     ) throws -> Data {
         try NoctweaveCoder.encode(
             PQGroupApplicationAADV2(
-                domain: "Noctweave/PQGroupExperimentalV2/application-aad",
-                profile: Self.selection.profile,
-                cipherSuite: Self.selection.cipherSuite,
+                domain: parameters.providerDomain("application-aad"),
+                profile: state.selection.profile,
+                cipherSuite: state.selection.cipherSuite,
                 groupId: state.groupId,
                 epoch: state.epoch,
                 transcriptHash: try requiredTranscriptHash(state),
@@ -1126,7 +1214,7 @@ public struct NoctweavePQGroupExperimentalProviderV2 {
     }
 
     private func requiredTranscriptHash(_ state: PQGroupLocalCryptoStateV2) throws -> Data {
-        guard let hash = state.acceptedTranscriptHash, hash.count == 32 else {
+        guard let hash = state.acceptedTranscriptHash, hash.count == parameters.digestBytes else {
             throw NoctweavePQGroupExperimentalErrorV2.inactiveState
         }
         return hash
@@ -1144,8 +1232,8 @@ private struct PQGroupDestinationAdmissionDigestV2: Codable, Equatable {
     let destinationCredentialHandle: GroupScopedCredentialHandleV2
     let packageDigest: Data
 
-    var isStructurallyValid: Bool {
-        destinationCredentialHandle.isStructurallyValid && packageDigest.count == 32
+    func isStructurallyValid(digestBytes: Int) -> Bool {
+        destinationCredentialHandle.isStructurallyValid && packageDigest.count == digestBytes
     }
 }
 
@@ -1155,8 +1243,9 @@ private struct PQGroupEpochCommitV2: Codable, Equatable {
     let destinationPackageDigests: [PQGroupDestinationAdmissionDigestV2]
 
     var isStructurallyValid: Bool {
-        proposal.isStructurallyValid
-            && epochSecretCommitment.count == 32
+        guard let parameters = GroupExperimentalParameters(selection: proposal.selection) else { return false }
+        return proposal.isStructurallyValid
+            && epochSecretCommitment.count == parameters.digestBytes
             && !destinationPackageDigests.isEmpty
             && destinationPackageDigests.count
                 <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials
@@ -1165,11 +1254,11 @@ private struct PQGroupEpochCommitV2: Codable, Equatable {
             }
             && Set(destinationPackageDigests.map(\.destinationCredentialHandle)).count
                 == destinationPackageDigests.count
-            && destinationPackageDigests.allSatisfy(\.isStructurallyValid)
+            && destinationPackageDigests.allSatisfy { $0.isStructurallyValid(digestBytes: parameters.digestBytes) }
     }
 }
 
-private struct PQGroupEpochSecretPackageCoreV2: Codable, Equatable {
+struct PQGroupEpochSecretPackageCoreV2: Codable, Equatable {
     let groupId: UUID
     let epoch: UInt64
     let destinationCredentialHandle: GroupScopedCredentialHandleV2
@@ -1177,10 +1266,10 @@ private struct PQGroupEpochSecretPackageCoreV2: Codable, Equatable {
     let kemCiphertext: Data
     let encryptedEpochSecret: EncryptedPayload
 
-    var isStructurallyValid: Bool {
+    func isStructurallyValid(digestBytes: Int) -> Bool {
         epoch > 0
             && destinationCredentialHandle.isStructurallyValid
-            && destinationAdmissionDigest.count == 32
+            && destinationAdmissionDigest.count == digestBytes
             && !kemCiphertext.isEmpty
             && encryptedEpochSecret.nonce.count == 12
             && !encryptedEpochSecret.ciphertext.isEmpty
@@ -1193,9 +1282,9 @@ private struct PQGroupEpochSecretPackageV2: Codable, Equatable {
     let epochSecretCommitment: Data
     let destinationPackageDigests: [PQGroupDestinationAdmissionDigestV2]
 
-    var isStructurallyValid: Bool {
-        core.isStructurallyValid
-            && epochSecretCommitment.count == 32
+    func isStructurallyValid(digestBytes: Int) -> Bool {
+        core.isStructurallyValid(digestBytes: digestBytes)
+            && epochSecretCommitment.count == digestBytes
             && !destinationPackageDigests.isEmpty
             && destinationPackageDigests.count
                 <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials
@@ -1204,7 +1293,7 @@ private struct PQGroupEpochSecretPackageV2: Codable, Equatable {
             }
             && Set(destinationPackageDigests.map(\.destinationCredentialHandle)).count
                 == destinationPackageDigests.count
-            && destinationPackageDigests.allSatisfy(\.isStructurallyValid)
+            && destinationPackageDigests.allSatisfy { $0.isStructurallyValid(digestBytes: digestBytes) }
     }
 }
 
@@ -1287,20 +1376,20 @@ private struct PQGroupLocalCryptoStateV2: Codable, Equatable {
     var senderChains: [PQGroupSenderChainStateV2]
 
     var isStructurallyValid: Bool {
-        version == 1
-            && selection == .currentExperimental
+        guard let parameters = GroupExperimentalParameters(selection: selection) else { return false }
+        return version == parameters.providerStateVersion
             && epoch > 0
             && localCredentialHandle.isStructurallyValid
-            && membershipDigest.count == 32
+            && membershipDigest.count == parameters.digestBytes
             && epochSecret.count == 32
-            && epochSecretCommitment.count == 32
-            && providerCommitDigest.count == 32
+            && epochSecretCommitment.count == parameters.digestBytes
+            && providerCommitDigest.count == parameters.digestBytes
             && ((activation == .provisional
                     && signedCommitDigest == nil
                     && acceptedTranscriptHash == nil)
                 || (activation == .active
-                    && signedCommitDigest?.count == 32
-                    && acceptedTranscriptHash?.count == 32))
+                    && signedCommitDigest?.count == parameters.digestBytes
+                    && acceptedTranscriptHash?.count == parameters.digestBytes))
             && !senderChains.isEmpty
             && senderChains.count
                 <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials
@@ -1314,7 +1403,8 @@ private struct PQGroupLocalCryptoStateV2: Codable, Equatable {
                 .computeEpochSecretCommitment(
                     epochSecret: epochSecret,
                     groupId: groupId,
-                    epoch: epoch
+                    epoch: epoch,
+                    parameters: parameters
                 )
     }
 
@@ -1340,51 +1430,50 @@ private struct PQGroupLocalCryptoStateV2: Codable, Equatable {
     }
 }
 
-private extension NoctweavePQGroupExperimentalProviderV2 {
+extension NoctweavePQGroupExperimentalProviderV2 {
     static func computeEpochSecretCommitment(
         epochSecret: Data,
         groupId: UUID,
-        epoch: UInt64
+        epoch: UInt64,
+        parameters: GroupExperimentalParameters
     ) -> Data {
-        epochSecretCommitment(epochSecret: epochSecret, groupId: groupId, epoch: epoch)
+        parameters.digest(pqGroupDomainMaterial(
+            parameters.providerDomain("epoch-secret-commitment"),
+            parts: [
+                Data(groupId.uuidString.lowercased().utf8),
+                pqGroupUInt64(epoch),
+                epochSecret
+            ]
+        ))
     }
 }
 
-private func pqGroupDigest<T: Encodable>(domain: String, encoded value: T) throws -> Data {
-    var material = pqGroupDomainMaterial(domain, parts: [])
+private func pqGroupDigest<T: Encodable>(
+    parameters: GroupExperimentalParameters,
+    domain: String,
+    encoded value: T
+) throws -> Data {
+    var material = pqGroupDomainMaterial(parameters.providerDomain(domain), parts: [])
     material.append(try NoctweaveCoder.encode(value, sortedKeys: true))
-    return Data(SHA256.hash(data: material))
-}
-
-private func epochSecretCommitment(
-    epochSecret: Data,
-    groupId: UUID,
-    epoch: UInt64
-) -> Data {
-    Data(SHA256.hash(data: pqGroupDomainMaterial(
-        "Noctweave/PQGroupExperimentalV2/epoch-secret-commitment",
-        parts: [
-            Data(groupId.uuidString.lowercased().utf8),
-            pqGroupUInt64(epoch),
-            epochSecret
-        ]
-    )))
+    return parameters.digest(material)
 }
 
 private func derivePackageKey(
+    parameters: GroupExperimentalParameters,
     sharedSecret: Data,
     proposal: GroupCryptoEpochProposalV2,
     credential: GroupProviderCredentialV2,
     commitment: Data
 ) -> Data {
     pqGroupHKDF(
+        parameters: parameters,
         input: sharedSecret,
         salt: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/package-salt",
+            parameters.providerDomain("package-salt"),
             parts: [commitment, proposal.proposedMembershipDigest]
         ),
         info: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/package-key",
+            parameters.providerDomain("package-key"),
             parts: [
                 Data(proposal.groupId.uuidString.lowercased().utf8),
                 pqGroupUInt64(proposal.nextEpoch),
@@ -1396,25 +1485,28 @@ private func derivePackageKey(
 }
 
 private func deriveEpochRoot(
+    parameters: GroupExperimentalParameters,
     epochSecret: Data,
     groupId: UUID,
     epoch: UInt64,
     membershipDigest: Data
 ) -> Data {
     pqGroupHKDF(
+        parameters: parameters,
         input: epochSecret,
         salt: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/epoch-salt",
+            parameters.providerDomain("epoch-salt"),
             parts: [Data(groupId.uuidString.lowercased().utf8), membershipDigest]
         ),
         info: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/epoch-root",
+            parameters.providerDomain("epoch-root"),
             parts: [pqGroupUInt64(epoch)]
         )
     )
 }
 
 private func deriveSenderRoot(
+    parameters: GroupExperimentalParameters,
     epochRoot: Data,
     groupId: UUID,
     epoch: UInt64,
@@ -1422,13 +1514,14 @@ private func deriveSenderRoot(
     credentialHandle: GroupScopedCredentialHandleV2
 ) -> Data {
     pqGroupHKDF(
+        parameters: parameters,
         input: epochRoot,
         salt: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/sender-salt",
+            parameters.providerDomain("sender-salt"),
             parts: [membershipDigest]
         ),
         info: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/sender-root",
+            parameters.providerDomain("sender-root"),
             parts: [
                 Data(groupId.uuidString.lowercased().utf8),
                 pqGroupUInt64(epoch),
@@ -1439,6 +1532,7 @@ private func deriveSenderRoot(
 }
 
 private func deriveMessageKey(
+    parameters: GroupExperimentalParameters,
     chainKey: Data,
     groupId: UUID,
     epoch: UInt64,
@@ -1446,19 +1540,21 @@ private func deriveMessageKey(
     counter: UInt64
 ) -> Data {
     pqGroupHKDF(
+        parameters: parameters,
         input: chainKey,
         salt: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/message-salt",
+            parameters.providerDomain("message-salt"),
             parts: [Data(groupId.uuidString.lowercased().utf8), pqGroupUInt64(epoch)]
         ),
         info: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/message-key",
+            parameters.providerDomain("message-key"),
             parts: [Data(credentialHandle.rawValue.utf8), pqGroupUInt64(counter)]
         )
     )
 }
 
 private func deriveNextChainKey(
+    parameters: GroupExperimentalParameters,
     chainKey: Data,
     groupId: UUID,
     epoch: UInt64,
@@ -1466,25 +1562,58 @@ private func deriveNextChainKey(
     counter: UInt64
 ) -> Data {
     pqGroupHKDF(
+        parameters: parameters,
         input: chainKey,
         salt: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/chain-salt",
+            parameters.providerDomain("chain-salt"),
             parts: [Data(groupId.uuidString.lowercased().utf8), pqGroupUInt64(epoch)]
         ),
         info: pqGroupDomainMaterial(
-            "Noctweave/PQGroupExperimentalV2/chain-next",
+            parameters.providerDomain("chain-next"),
             parts: [Data(credentialHandle.rawValue.utf8), pqGroupUInt64(counter)]
         )
     )
 }
 
-private func pqGroupHKDF(input: Data, salt: Data, info: Data) -> Data {
-    HKDF<SHA256>.deriveKey(
-        inputKeyMaterial: SymmetricKey(data: input),
-        salt: salt,
-        info: info,
-        outputByteCount: 32
-    ).dataRepresentation
+private extension GroupExperimentalParameters {
+    var providerStateVersion: Int {
+        switch self {
+        case .experimentalV2: return 1
+        case .experimentalV3: return 2
+        }
+    }
+
+    func providerDomain(_ name: String) -> String {
+        "Noctweave/PQGroupExperimentalV\(version)/\(name)"
+    }
+}
+
+private func groupProviderParameters(
+    for selection: GroupProtocolSelectionV2
+) throws -> GroupExperimentalParameters {
+    guard let parameters = GroupExperimentalParameters(selection: selection) else {
+        throw NoctweavePQGroupExperimentalErrorV2.invalidState
+    }
+    return parameters
+}
+
+private func pqGroupHKDF(
+    parameters: GroupExperimentalParameters,
+    input: Data,
+    salt: Data,
+    info: Data
+) -> Data {
+    let inputKey = SymmetricKey(data: input)
+    switch parameters {
+    case .experimentalV2:
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: inputKey, salt: salt, info: info, outputByteCount: 32
+        ).dataRepresentation
+    case .experimentalV3:
+        return HKDF<SHA384>.deriveKey(
+            inputKeyMaterial: inputKey, salt: salt, info: info, outputByteCount: 32
+        ).dataRepresentation
+    }
 }
 
 private func pqGroupDomainMaterial(_ domain: String, parts: [Data]) -> Data {

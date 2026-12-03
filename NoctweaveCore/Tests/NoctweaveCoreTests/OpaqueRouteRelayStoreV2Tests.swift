@@ -254,54 +254,67 @@ final class OpaqueRouteRelayStoreV2Tests: XCTestCase {
 
     func testSyncCarriesRouteRevisionAcrossRenewal() async throws {
         let fixture = try await makeFixture()
+        let oldExpiry = fixture.route.lease.expiresAt
+        let beforeRenewal = oldExpiry.addingTimeInterval(-310)
+        let renewalTime = oldExpiry.addingTimeInterval(-305)
+        let afterRenewal = oldExpiry.addingTimeInterval(-304)
+        let retryTime = oldExpiry.addingTimeInterval(1)
+        let syncTime = oldExpiry.addingTimeInterval(2)
         let before = try makePacket(
             Data("before-renewal".utf8),
             fixture: fixture,
-            authorizedAt: origin.addingTimeInterval(10),
+            authorizedAt: beforeRenewal,
             routeRevision: 0
         )
         _ = try await fixture.store.append(
             before,
             presentedCapability: fixture.material.sendCapability,
             confidentialTransport: true,
-            receivedAt: origin.addingTimeInterval(10)
+            receivedAt: beforeRenewal
         )
         let renewal = try fixture.material.makeRenewRequest(
             current: fixture.route,
-            newExpiry: origin.addingTimeInterval(8_000),
-            authorizedAt: origin.addingTimeInterval(20),
+            newExpiry: oldExpiry.addingTimeInterval(800),
+            authorizedAt: renewalTime,
             idempotencyKey: .generate()
         )
         let renewed = try await fixture.store.renew(
             renewal,
             presentedCapability: fixture.material.renewCapability,
             confidentialTransport: true,
-            receivedAt: origin.addingTimeInterval(20)
+            receivedAt: renewalTime
         )
         XCTAssertEqual(renewed.lease.renewalSequence, 1)
 
         let after = try makePacket(
             Data("after-renewal".utf8),
             fixture: fixture,
-            authorizedAt: origin.addingTimeInterval(21),
+            authorizedAt: afterRenewal,
             routeRevision: 1
         )
         _ = try await fixture.store.append(
             after,
             presentedCapability: fixture.material.sendCapability,
             confidentialTransport: true,
-            receivedAt: origin.addingTimeInterval(21)
+            receivedAt: afterRenewal
         )
+        let retried = try await fixture.store.renew(
+            renewal,
+            presentedCapability: fixture.material.renewCapability,
+            confidentialTransport: true,
+            receivedAt: retryTime
+        )
+        XCTAssertEqual(retried, renewed)
         let request = try fixture.material.makeSyncRequest(
             after: nil,
             limit: 8,
-            authorizedAt: origin.addingTimeInterval(22)
+            authorizedAt: syncTime
         )
         let response = try await fixture.store.sync(
             request,
             presentedCredential: fixture.material.readCredential,
             confidentialTransport: true,
-            receivedAt: origin.addingTimeInterval(22)
+            receivedAt: syncTime
         )
         XCTAssertEqual(response.packets.map(\.routeRevision), [0, 1])
         let openedBefore = try response.packets[0].packet.open(
@@ -320,6 +333,139 @@ final class OpaqueRouteRelayStoreV2Tests: XCTestCase {
         )) {
             XCTAssertEqual($0 as? OpaqueRoutePacketV2Error, .decryptionFailed)
         }
+    }
+
+    func testDirectV5ReceiveLeaseStagingBounds() async throws {
+        let duration = DirectV5RouteLeaseControl.duration
+        let fixture = try await makeFixture(leaseDuration: duration)
+        let sendRoute = try makeSendRoute(material: fixture.material, payloadKey: fixture.payloadKey, route: fixture.route)
+        var local = try LocalOpaqueReceiveRouteV2(
+            relay: sendRoute.relay, route: fixture.route, clientCapabilities: fixture.material, payloadKey: fixture.payloadKey
+        )
+        let expiry = fixture.route.lease.expiresAt
+        let dueAt = expiry.addingTimeInterval(-DirectV5RouteLeaseMaintenance.renewalWindow)
+        XCTAssertNil(try DirectV5RouteLeaseMaintenance.stage(local, at: dueAt.addingTimeInterval(-1), allowEarlyRenewal: false))
+        XCTAssertNil(try DirectV5RouteLeaseMaintenance.stage(local, at: origin.addingTimeInterval(0.9), allowEarlyRenewal: true))
+        let early = try XCTUnwrap(DirectV5RouteLeaseMaintenance.stage(
+            local, at: origin.addingTimeInterval(1.9), allowEarlyRenewal: true
+        ))
+        XCTAssertEqual(early.authorizedAt, origin.addingTimeInterval(1))
+        XCTAssertEqual(early.newExpiry, expiry.addingTimeInterval(1))
+        let due = try XCTUnwrap(DirectV5RouteLeaseMaintenance.stage(local, at: dueAt, allowEarlyRenewal: false))
+        let expected = try DirectV5RouteLeaseMaintenance.expectedRoute(for: due, current: local)
+        XCTAssertEqual(expected.routeID, fixture.route.routeID)
+        XCTAssertEqual(expected.lease.expiresAt, dueAt.addingTimeInterval(duration))
+        XCTAssertEqual(expected.lease.renewalSequence, 1)
+
+        XCTAssertThrowsError(try DirectV5RouteLeaseMaintenance.stage(local, at: expiry, allowEarlyRenewal: true)) {
+            XCTAssertEqual($0 as? DirectV5Delivery.Failure, .routeExpired)
+        }
+        local.gapState = .init(
+            reason: .retentionExpired, expectedSequence: 0, observedSequence: 1, retentionFloorSequence: 1, detectedAt: dueAt
+        )
+        XCTAssertThrowsError(try DirectV5RouteLeaseMaintenance.stage(local, at: dueAt, allowEarlyRenewal: false)) {
+            XCTAssertEqual($0 as? DirectV5Delivery.Failure, .routeGap)
+        }
+    }
+
+    func testDirectV5FragmentsKeepTheirPacketEpochAcrossLeaseRenewal() async throws {
+        let fixture = try await makeFixture()
+        let sendRoute = try makeSendRoute(material: fixture.material, payloadKey: fixture.payloadKey, route: fixture.route)
+        let capacity = NoctweaveOpaqueRoutePacketsV2.maximumFragmentPayloadBytes(for: .bytes4096)
+        let plaintext = Data(repeating: 0x91, count: capacity + 1)
+        let original = try OpaqueRouteSealedBundleV2.seal(
+            plaintext, to: sendRoute, routeRevision: DirectV5DeliveryState.packetEpoch,
+            authorizedAt: origin.addingTimeInterval(10)
+        )
+        let firstReceipt = try await fixture.store.append(
+            original.packets[0], presentedCapability: fixture.material.sendCapability,
+            confidentialTransport: true, receivedAt: origin.addingTimeInterval(10)
+        )
+        let first = try await fixture.store.sync(
+            fixture.material.makeSyncRequest(after: nil, limit: 1, authorizedAt: origin.addingTimeInterval(11)),
+            presentedCredential: fixture.material.readCredential, confidentialTransport: true,
+            receivedAt: origin.addingTimeInterval(11)
+        )
+        var delivery = DirectV5DeliveryState()
+        var local = try LocalOpaqueReceiveRouteV2(
+            relay: sendRoute.relay, route: fixture.route, clientCapabilities: fixture.material, payloadKey: fixture.payloadKey
+        )
+        let firstPacket = try XCTUnwrap(first.packets.first)
+        XCTAssertEqual(firstPacket.routeRevision, 0)
+        XCTAssertEqual(try delivery.consume(firstPacket, from: &local), .accepted)
+
+        let atRenewal = origin.addingTimeInterval(20)
+        let renewal = try fixture.material.makeRenewRequest(
+            current: fixture.route, newExpiry: origin.addingTimeInterval(8_000), authorizedAt: atRenewal,
+            idempotencyKey: .generate()
+        )
+        let renewed = try await fixture.store.renew(
+            renewal, presentedCapability: fixture.material.renewCapability, confidentialTransport: true, receivedAt: atRenewal
+        )
+        let retry = try await fixture.store.append(
+            original.packets[0], presentedCapability: fixture.material.sendCapability,
+            confidentialTransport: true, receivedAt: origin.addingTimeInterval(21)
+        )
+        XCTAssertEqual(retry, firstReceipt)
+        _ = try await fixture.store.append(
+            original.packets[1], presentedCapability: fixture.material.sendCapability,
+            confidentialTransport: true, receivedAt: origin.addingTimeInterval(21)
+        )
+        let second = try await fixture.store.sync(
+            fixture.material.makeSyncRequest(after: first.nextCursor, limit: 1, authorizedAt: origin.addingTimeInterval(22)),
+            presentedCredential: fixture.material.readCredential, confidentialTransport: true,
+            receivedAt: origin.addingTimeInterval(22)
+        )
+        let secondPacket = try XCTUnwrap(second.packets.first)
+        XCTAssertEqual(secondPacket.routeRevision, 1)
+        XCTAssertEqual(secondPacket.packet, original.packets[1])
+        XCTAssertThrowsError(try delivery.consume(secondPacket, from: &local)) {
+            XCTAssertEqual($0 as? DirectV5Delivery.Failure, .invalidRelayResponse)
+        }
+
+        let receivedAt = origin.addingTimeInterval(22)
+        XCTAssertTrue(second.isStructurallyValid)
+        XCTAssertEqual(second.gap(relativeTo: local, detectedAt: receivedAt)?.reason, .sequenceDiscontinuity)
+        XCTAssertThrowsError(try delivery.validatedGap(in: second, relativeTo: local, detectedAt: receivedAt)) {
+            XCTAssertEqual($0 as? DirectV5Delivery.Failure, .invalidRelayResponse)
+        }
+        XCTAssertNil(local.gapState)
+        XCTAssertEqual(local.reassembler.pendingBundleCount, 1)
+
+        var updated = try LocalOpaqueReceiveRouteV2(
+            relay: local.relay, route: renewed, clientCapabilities: local.clientCapabilities, payloadKey: local.payloadKey,
+            reassembler: local.reassembler
+        )
+        XCTAssertEqual(
+            try delivery.validatedGap(in: second, relativeTo: updated, detectedAt: receivedAt)?.reason,
+            .sequenceDiscontinuity
+        )
+        updated.committedCursor = first.nextCursor
+        updated.committedSequence = first.nextSequence
+        updated.committedRecordDigest = first.nextRecordDigest
+        var reopened = try NoctweaveCoder.decode(LocalOpaqueReceiveRouteV2.self, from: NoctweaveCoder.encode(updated))
+        guard case .complete(let bundle) = try delivery.consume(secondPacket, from: &reopened) else {
+            return XCTFail("A fragment accepted under the renewed lease must finish the persisted bundle")
+        }
+        XCTAssertEqual(bundle.payload, plaintext)
+        XCTAssertEqual(bundle.routeRevision, DirectV5DeliveryState.packetEpoch)
+        var reopenedDelivery = try NoctweaveCoder.decode(DirectV5DeliveryState.self, from: NoctweaveCoder.encode(delivery))
+        XCTAssertEqual(reopenedDelivery.lastReceivedLeaseRevision, 1)
+        XCTAssertThrowsError(try reopenedDelivery.consume(firstPacket, from: &reopened)) {
+            XCTAssertEqual($0 as? DirectV5Delivery.Failure, .invalidRelayResponse)
+        }
+
+        let renewedSendRoute = try reopened.peerSendRoute()
+        let v5 = try OpaqueRouteSealedBundleV2.seal(
+            Data([1]), to: renewedSendRoute, routeRevision: DirectV5DeliveryState.packetEpoch, authorizedAt: atRenewal
+        )
+        let generic = try OpaqueRouteSealedBundleV2.seal(Data([1]), to: renewedSendRoute, authorizedAt: atRenewal)
+        let v5Packet = try XCTUnwrap(v5.packets.first)
+        let genericPacket = try XCTUnwrap(generic.packets.first)
+        XCTAssertEqual(try v5Packet.open(payloadKey: fixture.payloadKey, routeRevision: 0).payload, Data([1]))
+        XCTAssertThrowsError(try v5Packet.open(payloadKey: fixture.payloadKey, routeRevision: 1))
+        XCTAssertEqual(try genericPacket.open(payloadKey: fixture.payloadKey, routeRevision: 1).payload, Data([1]))
+        XCTAssertThrowsError(try genericPacket.open(payloadKey: fixture.payloadKey, routeRevision: 0))
     }
 
     func testCursorAuthenticationAndRequestIdentifierConflict() async throws {

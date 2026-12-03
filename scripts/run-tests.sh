@@ -13,9 +13,12 @@ echo "Building public Core and CLI product paths..."
 swift build --package-path "$CORE_DIR" "${NOCTWEAVE_SWIFT_BUILD_FLAGS[@]}"
 
 echo "Running Core XCTest suite..."
+if [ -f "$JS_DIR/package.json" ]; then
+  export NOCTWEAVE_PQC_INTEROP_JS_DIR="$JS_DIR"
+fi
 swift test --package-path "$CORE_DIR" "${NOCTWEAVE_SWIFT_BUILD_FLAGS[@]}"
 
-echo "Running public CLI acceptance suite (init, state, maintenance, pairing artifacts)..."
+echo "Running public CLI acceptance suite (state, archive access, Direct v5 command policy)..."
 "$ROOT_DIR/scripts/test-cli.sh"
 
 echo "Building public relay product path..."

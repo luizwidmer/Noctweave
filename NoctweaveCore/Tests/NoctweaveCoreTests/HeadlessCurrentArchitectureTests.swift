@@ -3,7 +3,7 @@ import XCTest
 @testable import NoctweaveCore
 
 final class HeadlessCurrentArchitectureTests: XCTestCase {
-    func testDefaultPairingIntroductionNeverLeaksLocalPersonaName() async throws {
+    func testLegacyPairingFixtureNeverLeaksLocalPersonaName() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let state = try ClientState(
@@ -11,7 +11,7 @@ final class HeadlessCurrentArchitectureTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 100)
         )
         let client = try HeadlessMessagingClient(
-            stateStore: ClientStateStore(
+            legacyDirectFixtureStateStore: ClientStateStore(
                 fileURL: directory.appendingPathComponent("state.json"),
                 protection: .insecurePlaintextForTesting
             ),
@@ -49,8 +49,11 @@ final class HeadlessCurrentArchitectureTests: XCTestCase {
             fileURL: directory.appendingPathComponent("state.json"),
             protection: .insecurePlaintextForTesting
         )
-        let initial = try ClientState(
+        let preference = LocalRelayPreference(name: "Saved relay", endpoint: relay)
+        let initial = try ClientState.initialLocalState(
             displayName: "First local mask",
+            relayPreferences: [preference],
+            preferredRelayPreferenceID: preference.id,
             createdAt: Date(timeIntervalSince1970: 100)
         )
         let originalID = initial.activePersonaID
@@ -68,6 +71,8 @@ final class HeadlessCurrentArchitectureTests: XCTestCase {
         XCTAssertEqual(state.activePersonaID, replacement.id)
         XCTAssertEqual(state.personas.count, 1)
         XCTAssertFalse(state.personas.contains { $0.id == originalID })
+        XCTAssertEqual(state.relayPreferences, [preference])
+        XCTAssertTrue(state.preferredRelayPreferenceIDsByPersonaID.isEmpty)
         XCTAssertTrue(replacement.relationships.isEmpty)
         XCTAssertTrue(replacement.groupRuntimes.isEmpty)
     }
@@ -84,5 +89,17 @@ final class HeadlessCurrentArchitectureTests: XCTestCase {
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("noctweave-headless-current-\(UUID().uuidString)")
+    }
+}
+
+extension HeadlessMessagingClient {
+    static func openLegacyDirectFixture(
+        stateStore: ClientStateStore
+    ) async throws -> HeadlessMessagingClient {
+        let state = try await stateStore.load()
+        return try HeadlessMessagingClient(
+            legacyDirectFixtureStateStore: stateStore,
+            initialState: XCTUnwrap(state)
+        )
     }
 }

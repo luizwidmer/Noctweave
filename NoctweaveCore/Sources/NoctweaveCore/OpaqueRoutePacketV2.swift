@@ -442,6 +442,16 @@ public struct OpaqueRouteSealedBundleV2: Equatable {
         authorizedAt: Date = Date(),
         bundleID: OpaqueRouteBundleIDV2 = .generate()
     ) throws -> OpaqueRouteSealedBundleV2 {
+        try seal(payload, to: sendRoute, routeRevision: sendRoute.routeRevision, authorizedAt: authorizedAt, bundleID: bundleID)
+    }
+
+    static func seal(
+        _ payload: Data,
+        to sendRoute: OpaqueSendRouteV2,
+        routeRevision: UInt64,
+        authorizedAt: Date,
+        bundleID: OpaqueRouteBundleIDV2 = .generate()
+    ) throws -> OpaqueRouteSealedBundleV2 {
         guard !payload.isEmpty else { throw OpaqueRoutePacketV2Error.emptyPayload }
         guard payload.count <= NoctweaveOpaqueRoutePacketsV2.maximumBundleBytes else {
             throw OpaqueRoutePacketV2Error.payloadTooLarge
@@ -451,7 +461,6 @@ public struct OpaqueRouteSealedBundleV2: Equatable {
               authorizedAt.timeIntervalSince1970.isFinite else {
             throw OpaqueRoutePacketV2Error.invalidBundle
         }
-        let routeRevision = sendRoute.routeRevision
         let paddingBucket = sendRoute.policy.paddingBucket
         let payloadKey = sendRoute.payloadKey
         let fragmentCapacity = NoctweaveOpaqueRoutePacketsV2.maximumFragmentPayloadBytes(

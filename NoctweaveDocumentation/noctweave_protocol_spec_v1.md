@@ -138,9 +138,14 @@ fresh relationship-authority signing keys. It is not reusable outside that
 relationship. Consent, pending-request state, mute, receipt preferences, and
 block are likewise local relationship policy and produce no global identity.
 
-## 5. Direct profile
+## 5. Direct profiles
 
-The direct profile uses ML-KEM-768, ML-DSA-65, HKDF/HMAC-SHA-256, and
+Live direct messaging uses Direct v5 generation 2. Each relationship begins
+with an independently authenticated invitation and fresh identifiers,
+credentials, and routes. The archived Direct v4 wire profile remains documented
+below for local history and conformance vectors. [Direct v5 profile](direct_v5_bootstrap_draft.md)
+
+The archived Direct v4 profile uses ML-KEM-768, ML-DSA-65, HKDF/HMAC-SHA-256, and
 AES-256-GCM. Its authenticated session context binds:
 
 - relationship ID and conversation ID;
@@ -188,8 +193,7 @@ An application event contains:
 
 Standard families include text, attachment, reply, replacement, reaction,
 retraction, delivery receipt, and read receipt. The experimental call family is
-`org.noctweave.call/signal:1.0` and is negotiated separately from the direct-v4
-baseline.
+`org.noctweave.call/signal:2.0` on authenticated Direct v5 relationships.
 
 For one author relationship handle, `clientTransactionID` is unique within the
 bounded retained event log. Repeating it while retained cannot create a second
@@ -205,27 +209,23 @@ controls are retained as quarantined audit events and never executed.
 
 ## 6A. Experimental one-to-one calls
 
-`nw.call@1` carries exact, silent call signals inside an authenticated
-direct-v4 relationship. It is enabled only when both endpoints advertise the
-experimental module and call-signal content family. The initiator creates a
-fresh call-only ML-KEM-768 key pair; the responder encapsulates to its public
-key. Both roles bind the exact NCJ-1 offer and answer into one call root, then
-derive independent initiator/responder media keys per epoch.
+`nw.call@2` carries exact, silent signals in dedicated Call Signal frames
+inside an authenticated Direct v5 relationship. Both endpoints advertise
+the experimental module and signal content family. The caller generates a
+fresh call-only ML-KEM-1024 key pair and the peer encapsulates to its public
+key. Signals carry the call's Direct v5 relationship and role binding. The
+exact NCJ-1 offer and answer enter the SHA-384 key schedule. Each direction
+uses its own AES-256-GCM key for each epoch.
 
-Media payloads are independently AES-256-GCM protected and padded to one of six
-fixed buckets from 512 through 16,384 bytes. Nonces are deterministic from the
-directional epoch and sequence under a unique epoch key. Receivers require
-epoch zero first, permit only adjacent epoch movement, retain a 256-sequence
-replay window, and reject duplicate or retired frames.
+Media ciphertext occupies one of six fixed buckets from 512 through 16,384
+bytes. A unique epoch key protects the deterministic nonce from the epoch
+and sequence. Receivers start at epoch zero, accept adjacent epochs, retain a
+256-sequence replay window, and reject duplicate or retired frames. Loss of
+active counters requires a fresh call.
 
-The signaling module is transport independent. `webRTC`, `datagram`, and
-`relayWebSocket` candidates describe adapter choices inside relationship
-encryption; they do not make a current message relay a media relay. Active
-counter state is not resumable after a process crash. Calls are one-to-one;
-group calls are outside version 1.
-
-The complete wire objects, KDF, frame layout, metadata disclosure, and failure
-rules are normative in [`call_protocol_v1.md`](call_protocol_v1.md).
+The encrypted candidates name the media adapter, which can use WebRTC,
+datagrams, or WebSockets. The complete wire objects, key schedule, media
+layout, and failure rules are in the [Call v2 specification](call_protocol_v2.md).
 
 ## 7. Opaque routes
 
@@ -278,7 +278,14 @@ anonymity claim or a relay-selected route.
 
 Host objects are addressed by the lowercase hexadecimal SHA-256 digest of
 their exact bytes. `put` verifies that digest before persistence. `get` returns
-the exact bytes and an Ed25519-signed bounded hosting receipt. `release`
+the exact bytes and a bounded V2 ML-DSA-87 hosting receipt. The receipt
+signature covers `org.noctweave.net/hosting-receipt/v2`, a NUL byte, the
+ASCII object ID, and three unsigned big-endian 64-bit integers for byte
+count, storage timestamp, and expiry timestamp, in that order. The raw
+2,592-byte receipt public key follows. Clients verify the 4,627-byte
+signature against the host receipt key advertised in a verified relay
+identity. Start with a fresh host key and store, and publish objects again
+to obtain V2 receipts. `release`
 requires a 32-byte object-scoped capability whose domain-separated digest was
 committed during `put`.
 
@@ -286,16 +293,18 @@ A host relay is not the publisher authority and does not finalize publication
 heads. Publisher envelopes remain the authority for publication content and
 continuity.
 
-Each relay has a persistent ML-DSA-65 identity. A signed relay claim binds its
-derived relay ID, role, federation trust domain, endpoints, capability digest,
-Noctweb suffix, optional host receipt key, sequence, and validity window. The
+Each relay has a persistent ML-DSA-87 V2 identity. Its relay ID uses the
+`nwr2` prefix and a lowercase SHA-384 digest of the public key. A signed relay
+claim binds its derived relay ID, role, federation trust domain, endpoints,
+SHA-384 capability digest, Noctweb suffix, optional host receipt key,
+sequence, and validity window. The
 suffix is mandatory for non-solo standard and host relays and optional for solo
 development. Peers and clients must verify that claim before accepting a relay
 endpoint or receipt.
 
 The federation-local Noctweb namespace maps one restricted lowercase ASCII
 suffix to one relay identity. Ownership survives relay and claim expiry.
-Rotation requires one transition signed by both old and new relay keys.
+Rotation requires one transition signed by both V2 relay keys.
 Before recording a rotation, the receiving relay also admits the successor
 identity under its current federation policy. Manual membership requires a
 matching live allow-listed relay; curated membership requires the configured
@@ -466,11 +475,11 @@ or persistent directory. Exact fields, human verification, metadata exposure,
 and denial-of-service limits are specified in
 [`pairing_lobby_v1.md`](pairing_lobby_v1.md).
 
-Host-capable relays may separately advertise `nw.noctweb-data@1`. It provides
+Host-capable relays may separately advertise `nw.noctweb-data@2`. It provides
 bounded origin-scoped document collections and per-origin ML-DSA visitor
 accounts; it is not an SQL, global-login, or server-side execution service.
 Exact operations, policies, limits, and metadata exposure are specified in
-[`noctweb_data_service_v1.md`](noctweb_data_service_v1.md).
+[`noctweb_data_service_v2.md`](noctweb_data_service_v2.md).
 
 ## 11. Attachments
 
@@ -506,10 +515,11 @@ not an anonymity feature.
 
 ## 12. Groups
 
-The experimental group profile uses fresh group-scoped member handles and one
-active credential per member. Signed state includes epoch, previous transcript,
-members, roles, permission policy, and metadata digest. Commits add/remove
-members, replace a credential, update role/policy/metadata, or delete the group.
+The live experimental group v3 profile uses fresh group-scoped member handles
+and one active ML-DSA-87 and ML-KEM-1024 credential per member. Signed state
+includes epoch, previous transcript, members, roles, permission policy, and
+metadata digest. Commits add or remove members, replace a credential, update
+role, policy, or metadata, or delete the group. [Group protocol](group_protocol_design.md)
 
 Credential replacement requires authorization by the old active credential and
 proof of possession by the new credential. Forked or conflicting commits are

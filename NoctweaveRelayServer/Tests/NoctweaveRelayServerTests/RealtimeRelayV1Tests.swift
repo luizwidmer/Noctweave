@@ -283,6 +283,47 @@ final class RealtimeRelayV1Tests: XCTestCase {
         )) { XCTAssertEqual($0 as? RealtimeRelayRuntimeError, .conflict) }
     }
 
+    func testMediaCreateReclaimsExpiredCapacityAndRetainsLiveRetry() throws {
+        var runtime = RealtimeRelayRuntimeV1()
+        let now = Date(timeIntervalSince1970: 26_000)
+        let expired = MediaBlobCreateRequestV1(blobID: UUID(), blobCapability: capability(), chunkCount: 1, ttlSeconds: 60)
+        let live = MediaBlobCreateRequestV1(blobID: UUID(), blobCapability: capability(), chunkCount: 1, ttlSeconds: 600)
+        _ = try runtime.createRoute(RealtimeRouteCreateRequestV1(
+            routeCapability: capability(), appendCapability: capability(), readCapability: capability(),
+            expiresAt: now.addingTimeInterval(60)
+        ), now: now)
+        let first = try runtime.createMediaBlob(expired, now: now)
+        let liveReceipt = try runtime.createMediaBlob(live, now: now)
+        let payload = Data("encrypted-media".utf8)
+        for blob in [expired, live] {
+            _ = try runtime.uploadMediaBlob(MediaBlobUploadRequestV1(
+                blobID: blob.blobID, blobCapability: blob.blobCapability, chunkIndex: 0,
+                payload: payload, idempotencyKey: Data(repeating: 9, count: 32)
+            ), now: now)
+        }
+        let expiredKey = expired.blobID.uuidString.lowercased()
+        let stored = try XCTUnwrap(runtime.state.mediaBlobs[expiredKey])
+        for _ in 2..<RealtimeRelayLimitsV1.maximumMediaBlobs {
+            runtime.state.mediaBlobs[UUID().uuidString.lowercased()] = stored
+        }
+        XCTAssertEqual(runtime.state.mediaBlobs.count, RealtimeRelayLimitsV1.maximumMediaBlobs)
+
+        let replacement = try runtime.createMediaBlob(expired, now: first.expiresAt)
+        XCTAssertEqual(runtime.state.mediaBlobs.count, 2)
+        XCTAssertEqual(runtime.state.routes.count, 1)
+        XCTAssertEqual(replacement.expiresAt, first.expiresAt.addingTimeInterval(60))
+        XCTAssertEqual(runtime.state.mediaBlobs[expiredKey]?.idempotency, [:])
+        XCTAssertThrowsError(try runtime.fetchMediaBlob(
+            MediaBlobFetchRequestV1(blobID: expired.blobID, blobCapability: expired.blobCapability, chunkIndex: 0),
+            now: first.expiresAt
+        )) { XCTAssertEqual($0 as? RealtimeRelayRuntimeError, .unavailable) }
+        XCTAssertEqual(try runtime.createMediaBlob(live, now: first.expiresAt), liveReceipt)
+        XCTAssertEqual(try runtime.fetchMediaBlob(
+            MediaBlobFetchRequestV1(blobID: live.blobID, blobCapability: live.blobCapability, chunkIndex: 0),
+            now: first.expiresAt
+        ).payload, payload)
+    }
+
     func testMediaUploadIdempotencyBindsKeyAndChunkCoordinate() throws {
         var runtime = RealtimeRelayRuntimeV1()
         let now = Date(timeIntervalSince1970: 27_000)

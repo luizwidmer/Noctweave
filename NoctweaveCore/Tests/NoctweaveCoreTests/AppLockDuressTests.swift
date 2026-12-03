@@ -161,13 +161,13 @@ final class AppLockDuressTests: XCTestCase {
         let replacement = try original.replacementAfterDuress(plan: plan, password: "future password")
         let store = ClientStateStore(fileURL: root.appendingPathComponent("retained"), encryptionKey: SymmetricKey(size: .bits256), rollbackAnchorStore: VolatileClientStateRollbackAnchorStore())
         try await store.save(replacement, replacing: nil)
-        let sender = try await HeadlessMessagingClient.open(stateStore: store, displayName: "ignored")
+        let sender = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: store)
         let prepared = try await sender.prepareSend(body: .text("New message after replacement"), relationshipID: pair.relationshipID,
             sentAt: Date(timeIntervalSince1970: 1_788_000_010))
         var remoteState = try ClientState(displayName: "Peer")
         try remoteState.updateActivePersona { try $0.upsert(relationship: pair.responderRelationship) }
         let remoteStore = ClientStateStore(fileURL: root.appendingPathComponent("remote"), protection: .insecurePlaintextForTesting)
-        let remote = try HeadlessMessagingClient(stateStore: remoteStore, initialState: remoteState)
+        let remote = try HeadlessMessagingClient(legacyDirectFixtureStateStore: remoteStore, initialState: remoteState)
         let payload = try NoctweaveCoder.encode(prepared.envelope, sortedKeys: true)
         let route = try XCTUnwrap(pair.responderRelationship.localReceiveRoutes.first)
         let bundle = OpaqueRouteReassembledBundleV2(routeID: route.route.routeID,
@@ -330,8 +330,8 @@ final class AppLockDuressTests: XCTestCase {
 private func makeGenesisRecord(at date: Date) throws -> GroupRuntimeRecord {
     let groupID = UUID()
     let memberHandle = GroupScopedMemberHandleV2.generate()
-    let signingKey = try SigningKeyPair.generate()
-    let agreementKey = try AgreementKeyPair.generate()
+    let signingKey = try GroupSigningKeyPairV2.generate()
+    let agreementKey = try GroupAgreementKeyPairV2.generate()
     let admission = try GroupCredentialAdmissionV2.create(
         groupId: groupID,
         memberHandle: memberHandle,

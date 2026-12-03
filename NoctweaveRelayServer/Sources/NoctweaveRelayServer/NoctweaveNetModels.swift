@@ -12,7 +12,7 @@ enum NoctweaveNetLimits {
     static let maximumHostRetentionSeconds = 2_592_000
     static let maximumSiteLabelBytes = 48
     static let maximumPublisherIDBytes = 128
-    static let maximumHeadIDBytes = 71
+    static let maximumHeadIDBytes = 103
     static let maximumNameResolutionLifetime: TimeInterval = 5 * 60
 }
 
@@ -296,8 +296,13 @@ struct NoctweaveNetHostReleaseRequest: Codable, Equatable {
     }
 }
 
-struct NoctweaveNetHostingReceipt: Codable, Equatable {
-    static let signatureAlgorithm = "Ed25519"
+struct NoctweaveNetHostingReceiptV2: Codable, Hashable, Sendable {
+    static let version = 2
+    static let signatureAlgorithm = "ML-DSA-87"
+    static let publicKeyBytes = 2_592
+    static let signatureBytes = 4_627
+
+    let version: Int
 
     let objectID: String
     let byteCount: UInt64
@@ -308,6 +313,7 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
     let signature: Data
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
+        case version
         case objectID
         case byteCount
         case storedAt
@@ -318,6 +324,7 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
     }
 
     init(
+        version: Int = Self.version,
         objectID: String,
         byteCount: UInt64,
         storedAt: Date,
@@ -326,6 +333,7 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
         signatureAlgorithm: String = Self.signatureAlgorithm,
         signature: Data
     ) {
+        self.version = version
         self.objectID = objectID
         self.byteCount = byteCount
         self.storedAt = netCanonicalDate(storedAt)
@@ -341,6 +349,7 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
         let decodedStoredAt = try values.decode(Date.self, forKey: .storedAt)
         let decodedExpiresAt = try values.decode(Date.self, forKey: .expiresAt)
         self.init(
+            version: try values.decode(Int.self, forKey: .version),
             objectID: try values.decode(String.self, forKey: .objectID),
             byteCount: try values.decode(UInt64.self, forKey: .byteCount),
             storedAt: decodedStoredAt,
@@ -365,6 +374,7 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
             throw invalidModelEncoding(self, encoder, context: "Noctweave Net hosting receipt")
         }
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(version, forKey: .version)
         try values.encode(objectID, forKey: .objectID)
         try values.encode(byteCount, forKey: .byteCount)
         try values.encode(storedAt, forKey: .storedAt)
@@ -375,29 +385,29 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
     }
 
     var isStructurallyValid: Bool {
-        netObjectIDIsValid(objectID)
+        version == Self.version
+            && netObjectIDIsValid(objectID)
             && (1...UInt64(NoctweaveNetLimits.maximumHostObjectBytes)).contains(byteCount)
             && netIsCanonicalDate(storedAt)
             && netIsCanonicalDate(expiresAt)
             && expiresAt > storedAt
             && expiresAt.timeIntervalSince(storedAt)
                 <= TimeInterval(NoctweaveNetLimits.maximumHostRetentionSeconds)
-            && signingPublicKey.count == 32
+            && signingPublicKey.count == Self.publicKeyBytes
             && signatureAlgorithm == Self.signatureAlgorithm
-            && signature.count == 64
+            && signature.count == Self.signatureBytes
     }
 
     var isSignatureValid: Bool {
-        guard isStructurallyValid,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: signingPublicKey)
-        else {
-            return false
-        }
-        return publicKey.isValidSignature(signature, for: signingPayload)
+        guard isStructurallyValid else { return false }
+        return (try? OQSSignatureVerifier.shared.verifyThrowing(
+            signature: signature, data: signingPayload, publicKey: signingPublicKey,
+            algorithm: .mlDSA87
+        )) == true
     }
 
     var signingPayload: Data {
-        var data = Data("org.noctweave.net/hosting-receipt/v1".utf8)
+        var data = Data("org.noctweave.net/hosting-receipt/v2".utf8)
         data.append(0)
         data.append(Data(objectID.utf8))
         var bytes = byteCount.bigEndian
@@ -406,12 +416,13 @@ struct NoctweaveNetHostingReceipt: Codable, Equatable {
         withUnsafeBytes(of: &stored) { data.append(contentsOf: $0) }
         var expires = (UInt64(exactly: expiresAt.timeIntervalSince1970) ?? 0).bigEndian
         withUnsafeBytes(of: &expires) { data.append(contentsOf: $0) }
+        data.append(signingPublicKey)
         return data
     }
 }
 
 struct NoctweaveNetHostFetchResponse: Codable, Equatable {
-    let receipt: NoctweaveNetHostingReceipt
+    let receipt: NoctweaveNetHostingReceiptV2
     let payload: Data
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
@@ -419,7 +430,7 @@ struct NoctweaveNetHostFetchResponse: Codable, Equatable {
         case payload
     }
 
-    init(receipt: NoctweaveNetHostingReceipt, payload: Data) {
+    init(receipt: NoctweaveNetHostingReceiptV2, payload: Data) {
         self.receipt = receipt
         self.payload = payload
     }
@@ -428,7 +439,7 @@ struct NoctweaveNetHostFetchResponse: Codable, Equatable {
         try requireExactModelFields(decoder, CodingKeys.self, context: "Noctweave Net host fetch response")
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            receipt: try values.decode(NoctweaveNetHostingReceipt.self, forKey: .receipt),
+            receipt: try values.decode(NoctweaveNetHostingReceiptV2.self, forKey: .receipt),
             payload: try values.decode(Data.self, forKey: .payload)
         )
         guard isStructurallyValid else {

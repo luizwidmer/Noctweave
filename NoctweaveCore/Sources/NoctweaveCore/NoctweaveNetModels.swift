@@ -13,7 +13,7 @@ public enum NoctweaveNetLimits {
     public static let maximumHostRetentionSeconds = 2_592_000
     public static let maximumSiteLabelBytes = 48
     public static let maximumPublisherIDBytes = 128
-    public static let maximumHeadIDBytes = 71
+    public static let maximumHeadIDBytes = 103
     public static let maximumNameResolutionLifetime: TimeInterval = 5 * 60
 }
 
@@ -380,8 +380,13 @@ public struct NoctweaveNetHostReleaseRequest: Codable, Equatable {
     }
 }
 
-public struct NoctweaveNetHostingReceipt: Codable, Equatable {
-    public static let signatureAlgorithm = "Ed25519"
+public struct NoctweaveNetHostingReceiptV2: Codable, Hashable, Sendable {
+    public static let version = 2
+    public static let signatureAlgorithm = "ML-DSA-87"
+    public static let publicKeyBytes = 2_592
+    public static let signatureBytes = 4_627
+
+    public let version: Int
 
     public let objectID: String
     public let byteCount: UInt64
@@ -392,6 +397,7 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
     public let signature: Data
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
+        case version
         case objectID
         case byteCount
         case storedAt
@@ -402,6 +408,7 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
     }
 
     public init(
+        version: Int = Self.version,
         objectID: String,
         byteCount: UInt64,
         storedAt: Date,
@@ -410,6 +417,7 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
         signatureAlgorithm: String = Self.signatureAlgorithm,
         signature: Data
     ) {
+        self.version = version
         self.objectID = objectID
         self.byteCount = byteCount
         self.storedAt = noctweaveNetCanonicalDate(storedAt)
@@ -429,6 +437,7 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
         let decodedStoredAt = try values.decode(Date.self, forKey: .storedAt)
         let decodedExpiresAt = try values.decode(Date.self, forKey: .expiresAt)
         self.init(
+            version: try values.decode(Int.self, forKey: .version),
             objectID: try values.decode(String.self, forKey: .objectID),
             byteCount: try values.decode(UInt64.self, forKey: .byteCount),
             storedAt: decodedStoredAt,
@@ -457,6 +466,7 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
             )
         }
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(version, forKey: .version)
         try values.encode(objectID, forKey: .objectID)
         try values.encode(byteCount, forKey: .byteCount)
         try values.encode(storedAt, forKey: .storedAt)
@@ -467,29 +477,28 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
     }
 
     public var isStructurallyValid: Bool {
-        noctweaveNetObjectIDIsValid(objectID)
+        version == Self.version
+            && noctweaveNetObjectIDIsValid(objectID)
             && (1...UInt64(NoctweaveNetLimits.maximumHostObjectBytes)).contains(byteCount)
             && noctweaveNetIsCanonicalDate(storedAt)
             && noctweaveNetIsCanonicalDate(expiresAt)
             && expiresAt > storedAt
             && expiresAt.timeIntervalSince(storedAt)
                 <= TimeInterval(NoctweaveNetLimits.maximumHostRetentionSeconds)
-            && signingPublicKey.count == 32
+            && signingPublicKey.count == Self.publicKeyBytes
             && signatureAlgorithm == Self.signatureAlgorithm
-            && signature.count == 64
+            && signature.count == Self.signatureBytes
     }
 
     public var isSignatureValid: Bool {
-        guard isStructurallyValid,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: signingPublicKey)
-        else {
-            return false
-        }
-        return publicKey.isValidSignature(signature, for: signingPayload)
+        guard isStructurallyValid else { return false }
+        return (try? MLDSAAlgorithm.mlDsa87.verify(
+            signature: signature, data: signingPayload, publicKeyData: signingPublicKey
+        )) == true
     }
 
     public var signingPayload: Data {
-        var data = Data("org.noctweave.net/hosting-receipt/v1".utf8)
+        var data = Data("org.noctweave.net/hosting-receipt/v2".utf8)
         data.append(0)
         data.append(Data(objectID.utf8))
         var bytes = byteCount.bigEndian
@@ -498,12 +507,13 @@ public struct NoctweaveNetHostingReceipt: Codable, Equatable {
         withUnsafeBytes(of: &stored) { data.append(contentsOf: $0) }
         var expires = (UInt64(exactly: expiresAt.timeIntervalSince1970) ?? 0).bigEndian
         withUnsafeBytes(of: &expires) { data.append(contentsOf: $0) }
+        data.append(signingPublicKey)
         return data
     }
 }
 
 public struct NoctweaveNetHostFetchResponse: Codable, Equatable {
-    public let receipt: NoctweaveNetHostingReceipt
+    public let receipt: NoctweaveNetHostingReceiptV2
     public let payload: Data
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
@@ -511,7 +521,7 @@ public struct NoctweaveNetHostFetchResponse: Codable, Equatable {
         case payload
     }
 
-    public init(receipt: NoctweaveNetHostingReceipt, payload: Data) {
+    public init(receipt: NoctweaveNetHostingReceiptV2, payload: Data) {
         self.receipt = receipt
         self.payload = payload
     }
@@ -524,7 +534,7 @@ public struct NoctweaveNetHostFetchResponse: Codable, Equatable {
         )
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            receipt: try values.decode(NoctweaveNetHostingReceipt.self, forKey: .receipt),
+            receipt: try values.decode(NoctweaveNetHostingReceiptV2.self, forKey: .receipt),
             payload: try values.decode(Data.self, forKey: .payload)
         )
         guard isStructurallyValid else {
@@ -669,43 +679,123 @@ public struct NoctweaveNetHostReleaseReceipt: Codable, Equatable {
     }
 }
 
-public struct NoctweaveNetHostNameBindingRequestV1:
-    Codable,
-    Equatable
-{
+/// Fresh signing authority for hosted capsules and their relay name claims.
+public enum NoctwebCapsulePublisherV2 {
+    public static let signatureAlgorithm = "ML-DSA-87"
+    public static let publicKeyBytes = 2_592
+    public static let privateKeyBytes = 4_896
+    public static let signatureBytes = 4_627
+
+    public static func publisherID(for publicKey: Data) -> String {
+        var transcript = Data("org.noctweave.noctweb/capsule-publisher-id/v2\u{0}".utf8)
+        transcript.append(publicKey)
+        let digest = SHA384.hash(data: transcript)
+        return "nwpub2_" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+public struct NoctweaveNetHostNameBindingRequestV2: Codable, Equatable {
     public let version: Int
     public let relaySuffix: NoctwebRelaySuffixV1
     public let siteLabel: String
     public let objectID: String
     public let publisherID: String
-    public let headID: String?
+    public let headID: String
     public let revision: UInt64
     public let previousObjectID: String?
     public let idempotencyKey: Data
+    public let publisherSigningPublicKey: Data
+    public let hostSigningKeyDigest: Data
+    public let signatureAlgorithm: String
+    public let signature: Data
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case version
-        case relaySuffix
-        case siteLabel
-        case objectID
-        case publisherID
-        case headID
-        case revision
-        case previousObjectID
-        case idempotencyKey
+        case version, relaySuffix, siteLabel, objectID, publisherID, headID
+        case revision, previousObjectID, idempotencyKey, publisherSigningPublicKey
+        case hostSigningKeyDigest, signatureAlgorithm, signature
     }
 
-    public init(
+    private struct SigningFields: Encodable {
+        let binding: NoctweaveNetHostNameBindingRequestV2
+
+        func encode(to encoder: Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try binding.encodeFields(into: &values)
+        }
+    }
+
+    public static func signed(
+        relaySuffix: NoctwebRelaySuffixV1,
+        siteLabel: String,
+        objectID: String,
+        headID: String,
+        revision: UInt64,
+        previousObjectID: String?,
+        idempotencyKey: Data,
+        publisherSigningPublicKey: Data,
+        hostSigningPublicKey: Data,
+        sign: (Data) throws -> Data
+    ) throws -> Self {
+        guard hostSigningPublicKey.count == NoctweaveNetHostingReceiptV2.publicKeyBytes else {
+            throw Error.invalidClaim
+        }
+        let binding = Self(
+            version: 2,
+            relaySuffix: relaySuffix,
+            siteLabel: siteLabel,
+            objectID: objectID,
+            publisherID: NoctwebCapsulePublisherV2.publisherID(for: publisherSigningPublicKey),
+            headID: headID,
+            revision: revision,
+            previousObjectID: previousObjectID,
+            idempotencyKey: idempotencyKey,
+            publisherSigningPublicKey: publisherSigningPublicKey,
+            hostSigningKeyDigest: Data(SHA384.hash(data: hostSigningPublicKey)),
+            signatureAlgorithm: NoctwebCapsulePublisherV2.signatureAlgorithm,
+            signature: Data()
+        )
+        guard binding.hasValidFields else { throw Error.invalidClaim }
+        let signed = Self(
+            version: binding.version,
+            relaySuffix: binding.relaySuffix,
+            siteLabel: binding.siteLabel,
+            objectID: binding.objectID,
+            publisherID: binding.publisherID,
+            headID: binding.headID,
+            revision: binding.revision,
+            previousObjectID: binding.previousObjectID,
+            idempotencyKey: binding.idempotencyKey,
+            publisherSigningPublicKey: binding.publisherSigningPublicKey,
+            hostSigningKeyDigest: binding.hostSigningKeyDigest,
+            signatureAlgorithm: binding.signatureAlgorithm,
+            signature: try sign(binding.signingPayload())
+        )
+        guard try signed.verifyThrowing(expectedHostSigningPublicKey: hostSigningPublicKey) else {
+            throw Error.invalidClaim
+        }
+        return signed
+    }
+
+    private enum Error: Swift.Error {
+        case invalidClaim
+    }
+
+    private init(
+        version: Int,
         relaySuffix: NoctwebRelaySuffixV1,
         siteLabel: String,
         objectID: String,
         publisherID: String,
-        headID: String?,
+        headID: String,
         revision: UInt64,
         previousObjectID: String?,
-        idempotencyKey: Data
+        idempotencyKey: Data,
+        publisherSigningPublicKey: Data,
+        hostSigningKeyDigest: Data,
+        signatureAlgorithm: String,
+        signature: Data
     ) {
-        version = 1
+        self.version = version
         self.relaySuffix = relaySuffix
         self.siteLabel = siteLabel
         self.objectID = objectID
@@ -714,85 +804,89 @@ public struct NoctweaveNetHostNameBindingRequestV1:
         self.revision = revision
         self.previousObjectID = previousObjectID
         self.idempotencyKey = idempotencyKey
+        self.publisherSigningPublicKey = publisherSigningPublicKey
+        self.hostSigningKeyDigest = hostSigningKeyDigest
+        self.signatureAlgorithm = signatureAlgorithm
+        self.signature = signature
     }
 
-    public var isStructurallyValid: Bool {
-        version == 1
+    private var hasValidFields: Bool {
+        version == 2
             && relaySuffix.isStructurallyValid
             && noctweaveNetSiteLabelIsValid(siteLabel)
             && noctweaveNetObjectIDIsValid(objectID)
             && noctweaveNetPublisherIDIsValid(publisherID)
-            && (headID == nil
-                || noctweaveNetDigestIDIsValid(headID!))
+            && noctweaveNetDigestIDIsValid(headID)
             && revision > 0
-            && revision <= UInt64(RelayIdentityV1.maximumSequence)
-            && (previousObjectID == nil
-                || noctweaveNetObjectIDIsValid(previousObjectID!))
-            && idempotencyKey.count
-                == NoctweaveNetLimits.idempotencyKeyBytes
+            && revision <= UInt64(RelayIdentityV2.maximumSequence)
+            && previousObjectID.map(noctweaveNetObjectIDIsValid) != false
+            && idempotencyKey.count == NoctweaveNetLimits.idempotencyKeyBytes
+            && publisherSigningPublicKey.count == NoctwebCapsulePublisherV2.publicKeyBytes
+            && hostSigningKeyDigest.count == SHA384.byteCount
+            && signatureAlgorithm == NoctwebCapsulePublisherV2.signatureAlgorithm
+    }
+
+    public var isStructurallyValid: Bool {
+        hasValidFields && signature.count == NoctwebCapsulePublisherV2.signatureBytes
+    }
+
+    public func verifyThrowing(expectedHostSigningPublicKey: Data) throws -> Bool {
+        guard isStructurallyValid,
+              expectedHostSigningPublicKey.count == NoctweaveNetHostingReceiptV2.publicKeyBytes,
+              hostSigningKeyDigest == Data(SHA384.hash(data: expectedHostSigningPublicKey)),
+              publisherID == NoctwebCapsulePublisherV2.publisherID(for: publisherSigningPublicKey)
+        else { return false }
+        return try MLDSAAlgorithm.mlDsa87.verify(
+            signature: signature, data: signingPayload(), publicKeyData: publisherSigningPublicKey
+        )
+    }
+
+    private func signingPayload() throws -> Data {
+        var payload = Data("Noctweave/NetHostNameBinding/v2\u{0}".utf8)
+        payload.append(try NoctweaveCanonicalJSON.encode(SigningFields(binding: self)))
+        return payload
     }
 
     public init(from decoder: Decoder) throws {
-        try noctweaveNetRequireExactFields(
-            decoder,
-            CodingKeys.self,
-            context: "Noctweave Net host name binding request"
-        )
+        try noctweaveNetRequireExactFields(decoder, CodingKeys.self, context: "Noctweave Net host name binding request")
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            relaySuffix: try values.decode(
-                NoctwebRelaySuffixV1.self,
-                forKey: .relaySuffix
-            ),
-            siteLabel: try values.decode(
-                String.self,
-                forKey: .siteLabel
-            ),
-            objectID: try values.decode(
-                String.self,
-                forKey: .objectID
-            ),
-            publisherID: try values.decode(
-                String.self,
-                forKey: .publisherID
-            ),
-            headID: try values.decodeIfPresent(
-                String.self,
-                forKey: .headID
-            ),
-            revision: try values.decode(
-                UInt64.self,
-                forKey: .revision
-            ),
-            previousObjectID: try values.decodeIfPresent(
-                String.self,
-                forKey: .previousObjectID
-            ),
-            idempotencyKey: try values.decode(
-                Data.self,
-                forKey: .idempotencyKey
-            )
+            version: try values.decode(Int.self, forKey: .version),
+            relaySuffix: try values.decode(NoctwebRelaySuffixV1.self, forKey: .relaySuffix),
+            siteLabel: try values.decode(String.self, forKey: .siteLabel),
+            objectID: try values.decode(String.self, forKey: .objectID),
+            publisherID: try values.decode(String.self, forKey: .publisherID),
+            headID: try values.decode(String.self, forKey: .headID),
+            revision: try values.decode(UInt64.self, forKey: .revision),
+            previousObjectID: try values.decodeIfPresent(String.self, forKey: .previousObjectID),
+            idempotencyKey: try values.decode(Data.self, forKey: .idempotencyKey),
+            publisherSigningPublicKey: try values.decode(Data.self, forKey: .publisherSigningPublicKey),
+            hostSigningKeyDigest: try values.decode(Data.self, forKey: .hostSigningKeyDigest),
+            signatureAlgorithm: try values.decode(String.self, forKey: .signatureAlgorithm),
+            signature: try values.decode(Data.self, forKey: .signature)
         )
-        guard try values.decode(Int.self, forKey: .version) == version,
-              isStructurallyValid else {
+        guard isStructurallyValid else {
             throw DecodingError.dataCorruptedError(
                 forKey: .version,
                 in: values,
-                debugDescription:
-                    "Noctweave Net host name binding request is invalid"
+                debugDescription: "Noctweave Net host name binding request is invalid"
             )
         }
     }
 
     public func encode(to encoder: Encoder) throws {
         guard isStructurallyValid else {
-            throw noctweaveNetInvalidEncoding(
+            throw EncodingError.invalidValue(
                 self,
-                encoder,
-                context: "Noctweave Net host name binding request"
+                .init(codingPath: encoder.codingPath, debugDescription: "Invalid Noctweb name claim")
             )
         }
         var values = encoder.container(keyedBy: CodingKeys.self)
+        try encodeFields(into: &values)
+        try values.encode(signature, forKey: .signature)
+    }
+
+    private func encodeFields(into values: inout KeyedEncodingContainer<CodingKeys>) throws {
         try values.encode(version, forKey: .version)
         try values.encode(relaySuffix, forKey: .relaySuffix)
         try values.encode(siteLabel, forKey: .siteLabel)
@@ -802,6 +896,9 @@ public struct NoctweaveNetHostNameBindingRequestV1:
         try values.encode(revision, forKey: .revision)
         try values.encode(previousObjectID, forKey: .previousObjectID)
         try values.encode(idempotencyKey, forKey: .idempotencyKey)
+        try values.encode(publisherSigningPublicKey, forKey: .publisherSigningPublicKey)
+        try values.encode(hostSigningKeyDigest, forKey: .hostSigningKeyDigest)
+        try values.encode(signatureAlgorithm, forKey: .signatureAlgorithm)
     }
 }
 
@@ -874,20 +971,20 @@ public struct NoctweaveNetHostNameRequestV1: Codable, Equatable {
     }
 }
 
-public struct NoctweaveNetHostNameResolutionV1:
+public struct NoctweaveNetHostNameResolutionV3:
     Codable,
     Equatable
 {
     public static let signatureAlgorithm =
-        RelayIdentityV1.signatureAlgorithm
+        RelayIdentityV2.signatureAlgorithm
 
     public let version: Int
-    public let relayID: RelayIdentityIDV1
+    public let relayID: RelayIdentityIDV2
     public let relaySuffix: NoctwebRelaySuffixV1
     public let siteLabel: String
     public let objectID: String
     public let publisherID: String
-    public let headID: String?
+    public let headID: String
     public let revision: UInt64
     public let updatedAt: Date
     public let expiresAt: Date
@@ -896,12 +993,12 @@ public struct NoctweaveNetHostNameResolutionV1:
 
     private struct Unsigned: Codable {
         let version: Int
-        let relayID: RelayIdentityIDV1
+        let relayID: RelayIdentityIDV2
         let relaySuffix: NoctwebRelaySuffixV1
         let siteLabel: String
         let objectID: String
         let publisherID: String
-        let headID: String?
+        let headID: String
         let revision: UInt64
         let updatedAt: Date
         let expiresAt: Date
@@ -924,11 +1021,11 @@ public struct NoctweaveNetHostNameResolutionV1:
     }
 
     public static func signed(
-        binding: NoctweaveNetHostNameBindingRequestV1,
+        binding: NoctweaveNetHostNameBindingRequestV2,
         updatedAt: Date,
-        signer: RelayIdentityKeyMaterialV1,
+        signer: RelayIdentityKeyMaterialV2,
         at now: Date = Date()
-    ) throws -> NoctweaveNetHostNameResolutionV1 {
+    ) throws -> NoctweaveNetHostNameResolutionV3 {
         let canonicalUpdatedAt = noctweaveNetCanonicalDate(updatedAt)
         let canonicalNow = noctweaveNetCanonicalDate(now)
         let expiresAt = noctweaveNetCanonicalDate(
@@ -937,7 +1034,7 @@ public struct NoctweaveNetHostNameResolutionV1:
             )
         )
         let unsigned = Unsigned(
-            version: 1,
+            version: 3,
             relayID: signer.relayID,
             relaySuffix: binding.relaySuffix,
             siteLabel: binding.siteLabel,
@@ -949,9 +1046,9 @@ public struct NoctweaveNetHostNameResolutionV1:
             expiresAt: expiresAt,
             signatureAlgorithm: signatureAlgorithm
         )
-        return NoctweaveNetHostNameResolutionV1(
+        return NoctweaveNetHostNameResolutionV3(
             unsigned: unsigned,
-            signature: try signer.signingKeyPair.sign(
+            signature: try signer.sign(
                 transcript(for: unsigned)
             )
         )
@@ -973,16 +1070,15 @@ public struct NoctweaveNetHostNameResolutionV1:
     }
 
     public var isStructurallyValid: Bool {
-        version == 1
+        version == 3
             && relayID.isStructurallyValid
             && relaySuffix.isStructurallyValid
             && noctweaveNetSiteLabelIsValid(siteLabel)
             && noctweaveNetObjectIDIsValid(objectID)
             && noctweaveNetPublisherIDIsValid(publisherID)
-            && (headID == nil
-                || noctweaveNetDigestIDIsValid(headID!))
+            && noctweaveNetDigestIDIsValid(headID)
             && revision > 0
-            && revision <= UInt64(RelayIdentityV1.maximumSequence)
+            && revision <= UInt64(RelayIdentityV2.maximumSequence)
             && noctweaveNetIsCanonicalDate(updatedAt)
             && noctweaveNetIsCanonicalDate(expiresAt)
             && expiresAt > updatedAt
@@ -991,11 +1087,11 @@ public struct NoctweaveNetHostNameResolutionV1:
                     NoctweaveNetLimits.maximumNameResolutionLifetime
                 )
             && signatureAlgorithm == Self.signatureAlgorithm
-            && !signature.isEmpty
+            && signature.count == RelayIdentityV2.signatureBytes
     }
 
     public func verifyThrowing(
-        expectedRelayIdentity: SignedRelayIdentityClaimV1,
+        expectedRelayIdentity: SignedRelayIdentityClaimV2,
         at now: Date = Date()
     ) throws -> Bool {
         guard isStructurallyValid,
@@ -1004,11 +1100,11 @@ public struct NoctweaveNetHostNameResolutionV1:
               relaySuffix
                 == expectedRelayIdentity.claim.noctwebSuffix,
               expiresAt >= now.addingTimeInterval(
-                -RelayIdentityV1.maximumClockSkew
+                -RelayIdentityV2.maximumClockSkew
               ) else {
             return false
         }
-        return try SigningKeyPair.verifyThrowing(
+        return try RelayIdentityV2.signingAlgorithm.verify(
             signature: signature,
             data: Self.transcript(for: unsigned),
             publicKeyData:
@@ -1034,7 +1130,7 @@ public struct NoctweaveNetHostNameResolutionV1:
 
     private static func transcript(for value: Unsigned) throws -> Data {
         var transcript = Data(
-            "Noctweave/NoctwebHostNameResolution/v1\u{0}".utf8
+            "Noctweave/NoctwebHostNameResolution/v3\u{0}".utf8
         )
         transcript.append(try NoctweaveCanonicalJSON.encode(value))
         return transcript
@@ -1050,7 +1146,7 @@ public struct NoctweaveNetHostNameResolutionV1:
         let unsigned = Unsigned(
             version: try values.decode(Int.self, forKey: .version),
             relayID: try values.decode(
-                RelayIdentityIDV1.self,
+                RelayIdentityIDV2.self,
                 forKey: .relayID
             ),
             relaySuffix: try values.decode(
@@ -1069,7 +1165,7 @@ public struct NoctweaveNetHostNameResolutionV1:
                 String.self,
                 forKey: .publisherID
             ),
-            headID: try values.decodeIfPresent(
+            headID: try values.decode(
                 String.self,
                 forKey: .headID
             ),
@@ -1150,23 +1246,23 @@ private func noctweaveNetSiteLabelIsValid(_ value: String) -> Bool {
 }
 
 private func noctweaveNetPublisherIDIsValid(_ value: String) -> Bool {
-    guard value.hasPrefix("nwpub1_"),
-          value.utf8.count == "nwpub1_".utf8.count + 64,
+    guard value.hasPrefix("nwpub2_"),
+          value.utf8.count == "nwpub2_".utf8.count + 96,
           value.utf8.count
             <= NoctweaveNetLimits.maximumPublisherIDBytes else {
         return false
     }
-    return value.dropFirst("nwpub1_".count).utf8.allSatisfy {
+    return value.dropFirst("nwpub2_".count).utf8.allSatisfy {
         (48...57).contains($0) || (97...102).contains($0)
     }
 }
 
 private func noctweaveNetDigestIDIsValid(_ value: String) -> Bool {
-    guard value.hasPrefix("sha256:"),
+    guard value.hasPrefix("sha384:"),
           value.utf8.count == NoctweaveNetLimits.maximumHeadIDBytes else {
         return false
     }
-    return value.dropFirst("sha256:".count).utf8.allSatisfy {
+    return value.dropFirst("sha384:".count).utf8.allSatisfy {
         (48...57).contains($0) || (97...102).contains($0)
     }
 }

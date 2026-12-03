@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 private struct StrictGroupPeerEpochCodingKey: CodingKey {
@@ -32,22 +31,23 @@ private func requireExactGroupPeerEpochKeys<Key: CodingKey & CaseIterable>(
     }
 }
 
-private func exactGroupArtifactDigest<T: Encodable>(_ artifact: T) -> Data? {
-    guard let bytes = try? NoctweaveCoder.encode(artifact, sortedKeys: true) else {
-        return nil
-    }
-    return Data(SHA256.hash(data: bytes))
+private func exactGroupArtifactDigest<T: Encodable>(
+    _ artifact: T,
+    parameters: GroupExperimentalParameters
+) -> Data? {
+    try? parameters.digest(artifact)
 }
 
 private func peerEpochArtifactDigest(
+    parameters: GroupExperimentalParameters,
     transitionDigest: Data,
     welcomeDigest: Data?
 ) -> Data {
-    var bytes = Data("noctweave/group-peer-epoch-artifact/v2".utf8)
+    var bytes = Data("noctweave/group-peer-epoch-artifact/v\(parameters.version)".utf8)
     bytes.append(transitionDigest)
     bytes.append(welcomeDigest == nil ? 0 : 1)
     if let welcomeDigest { bytes.append(welcomeDigest) }
-    return Data(SHA256.hash(data: bytes))
+    return parameters.digest(bytes)
 }
 
 public enum GroupPeerEpochOutcomeV2: String, Codable, Equatable {
@@ -91,14 +91,18 @@ public struct GroupPeerEpochJournalEntryV2: Codable, Equatable, Identifiable {
         outcome: GroupPeerEpochOutcomeV2,
         observedAt: Date
     ) throws {
-        guard let transitionDigest = transition.digest,
-              let commitDigest = exactGroupArtifactDigest(transition.commit),
-              let stateDigest = exactGroupArtifactDigest(transition.nextState) else {
+        guard let parameters = transition.commit.parameters,
+              let transitionDigest = transition.digest,
+              let commitDigest = exactGroupArtifactDigest(transition.commit, parameters: parameters),
+              let stateDigest = exactGroupArtifactDigest(transition.nextState, parameters: parameters) else {
             throw GroupRuntimeError.invalidPeerEpoch
         }
         let welcomeDigest: Data?
         if let welcome {
-            guard let digest = exactGroupArtifactDigest(welcome) else {
+            guard welcome.version == parameters.version,
+                  welcome.profile == parameters.selection.profile,
+                  welcome.cipherSuite == parameters.selection.cipherSuite,
+                  let digest = exactGroupArtifactDigest(welcome, parameters: parameters) else {
                 throw GroupRuntimeError.invalidPeerEpoch
             }
             welcomeDigest = digest
@@ -195,19 +199,25 @@ public struct GroupPeerEpochJournalEntryV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        baseEpoch < UInt64.max
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transitionDigest.count) else {
+            return false
+        }
+        return baseEpoch < UInt64.max
             && nextEpoch == baseEpoch + 1
-            && transitionDigest.count == SHA256.byteCount
-            && commitArtifactDigest.count == SHA256.byteCount
-            && stateArtifactDigest.count == SHA256.byteCount
-            && providerCommitDigest.count == SHA256.byteCount
+            && commitArtifactDigest.count == parameters.digestBytes
+            && stateArtifactDigest.count == parameters.digestBytes
+            && providerCommitDigest.count == parameters.digestBytes
             && (welcomeArtifactDigest == nil
-                || welcomeArtifactDigest?.count == SHA256.byteCount)
+                || welcomeArtifactDigest?.count == parameters.digestBytes)
             && observedAt.timeIntervalSince1970.isFinite
     }
 
     public var artifactDigest: Data {
-        peerEpochArtifactDigest(
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transitionDigest.count) else {
+            return Data()
+        }
+        return peerEpochArtifactDigest(
+            parameters: parameters,
             transitionDigest: transitionDigest,
             welcomeDigest: welcomeArtifactDigest
         )
@@ -217,14 +227,15 @@ public struct GroupPeerEpochJournalEntryV2: Codable, Equatable, Identifiable {
         transition: GroupEpochTransitionEnvelopeV2,
         welcome: SignedGroupWelcomeV2?
     ) -> Bool {
-        let suppliedWelcomeDigest = welcome.flatMap(exactGroupArtifactDigest)
+        guard let parameters = transition.commit.parameters else { return false }
+        let suppliedWelcomeDigest = welcome.flatMap { exactGroupArtifactDigest($0, parameters: parameters) }
         guard welcome == nil || suppliedWelcomeDigest != nil else { return false }
         return groupId == transition.commit.groupId
             && baseEpoch == transition.commit.baseEpoch
             && nextEpoch == transition.commit.nextEpoch
             && transitionDigest == transition.digest
-            && commitArtifactDigest == exactGroupArtifactDigest(transition.commit)
-            && stateArtifactDigest == exactGroupArtifactDigest(transition.nextState)
+            && commitArtifactDigest == exactGroupArtifactDigest(transition.commit, parameters: parameters)
+            && stateArtifactDigest == exactGroupArtifactDigest(transition.nextState, parameters: parameters)
             && providerCommitDigest == transition.commit.providerCommitDigest
             && welcomeArtifactDigest == suppliedWelcomeDigest
     }
@@ -258,12 +269,13 @@ public struct GroupPeerEpochForkQuarantineV2: Codable, Equatable, Identifiable {
         welcome: SignedGroupWelcomeV2?,
         quarantinedAt: Date
     ) throws {
-        guard let transitionDigest = transition.digest else {
+        guard let parameters = transition.commit.parameters,
+              let transitionDigest = transition.digest else {
             throw GroupRuntimeError.invalidPeerEpoch
         }
         let welcomeDigest: Data?
         if let welcome {
-            guard let digest = exactGroupArtifactDigest(welcome) else {
+            guard let digest = exactGroupArtifactDigest(welcome, parameters: parameters) else {
                 throw GroupRuntimeError.invalidPeerEpoch
             }
             welcomeDigest = digest
@@ -276,6 +288,7 @@ public struct GroupPeerEpochForkQuarantineV2: Codable, Equatable, Identifiable {
             baseEpoch: transition.commit.baseEpoch,
             acceptedArtifactDigest: acceptedArtifactDigest,
             conflictingArtifactDigest: peerEpochArtifactDigest(
+                parameters: parameters,
                 transitionDigest: transitionDigest,
                 welcomeDigest: welcomeDigest
             ),
@@ -345,13 +358,16 @@ public struct GroupPeerEpochForkQuarantineV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        baseEpoch > 0
-            && acceptedArtifactDigest.count == SHA256.byteCount
-            && conflictingArtifactDigest.count == SHA256.byteCount
-            && transitionDigest.count == SHA256.byteCount
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transitionDigest.count) else {
+            return false
+        }
+        return baseEpoch > 0
+            && acceptedArtifactDigest.count == parameters.digestBytes
+            && conflictingArtifactDigest.count == parameters.digestBytes
             && (conflictingWelcomeDigest == nil
-                || conflictingWelcomeDigest?.count == SHA256.byteCount)
+                || conflictingWelcomeDigest?.count == parameters.digestBytes)
             && conflictingArtifactDigest == peerEpochArtifactDigest(
+                parameters: parameters,
                 transitionDigest: transitionDigest,
                 welcomeDigest: conflictingWelcomeDigest
             )
@@ -417,7 +433,7 @@ public struct GroupLocalRemovalStateV2: Codable, Equatable {
         memberHandle.isStructurallyValid
             && removedCredentialHandle.isStructurallyValid
             && acceptedEpoch > 0
-            && transitionDigest.count == SHA256.byteCount
+            && GroupExperimentalParameters(digestByteCount: transitionDigest.count) != nil
             && observedAt.timeIntervalSince1970.isFinite
     }
 }

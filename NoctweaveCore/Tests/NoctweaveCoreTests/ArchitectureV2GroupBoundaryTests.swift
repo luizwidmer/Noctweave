@@ -51,12 +51,12 @@ final class ArchitectureV2GroupBoundaryTests: XCTestCase {
             role: .member,
             addedEpoch: fixture.state.epoch + 1
         )
-        let newClientKey = try SigningKeyPair.generate()
+        let newClientKey = try GroupSigningKeyPairV2.generate(selection: .experimentalV2)
         let projection = try GroupCredentialAdmissionV2.create(
             groupId: fixture.state.groupId,
             memberHandle: newMember.id,
             groupSigningKey: newClientKey,
-            groupAgreementKey: try AgreementKeyPair.generate(),
+            groupAgreementKey: try GroupAgreementKeyPairV2.generate(selection: .experimentalV2),
             issuedAt: fixture.state.signedAt,
             expiresAt: fixture.state.signedAt.addingTimeInterval(3_600)
         )
@@ -181,12 +181,12 @@ final class ArchitectureV2GroupBoundaryTests: XCTestCase {
             role: .member,
             addedEpoch: fixture.state.epoch + 1
         )
-        let memberKey = try SigningKeyPair.generate()
+        let memberKey = try GroupSigningKeyPairV2.generate(selection: .experimentalV2)
         let memberProjection = try GroupCredentialAdmissionV2.create(
             groupId: fixture.state.groupId,
             memberHandle: member.id,
             groupSigningKey: memberKey,
-            groupAgreementKey: try AgreementKeyPair.generate(),
+            groupAgreementKey: try GroupAgreementKeyPairV2.generate(selection: .experimentalV2),
             issuedAt: fixture.state.signedAt,
             expiresAt: fixture.state.signedAt.addingTimeInterval(3_600)
         )
@@ -215,12 +215,12 @@ final class ArchitectureV2GroupBoundaryTests: XCTestCase {
             signingKey: fixture.ownerKey
         )
 
-        let replacementKey = try SigningKeyPair.generate()
+        let replacementKey = try GroupSigningKeyPairV2.generate(selection: .experimentalV2)
         let replacementProjection = try GroupCredentialAdmissionV2.create(
             groupId: stateWithMember.groupId,
             memberHandle: member.id,
             groupSigningKey: replacementKey,
-            groupAgreementKey: try AgreementKeyPair.generate(),
+            groupAgreementKey: try GroupAgreementKeyPairV2.generate(selection: .experimentalV2),
             issuedAt: stateWithMember.signedAt,
             expiresAt: stateWithMember.signedAt.addingTimeInterval(3_600)
         )
@@ -292,19 +292,19 @@ private extension ArchitectureV2GroupBoundaryTests {
     struct GenesisFixture {
         let state: SignedGroupStateV2
         let ownerLeaf: GroupMemberCredentialV2
-        let ownerKey: SigningKeyPair
+        let ownerKey: GroupSigningKeyPairV2
     }
 
     func makeGenesis() throws -> GenesisFixture {
         let groupId = UUID()
         let signedAt = Date(timeIntervalSince1970: 10_000)
         let owner = GroupMemberV2(id: .generate(), role: .owner, addedEpoch: 1)
-        let ownerKey = try SigningKeyPair.generate()
+        let ownerKey = try GroupSigningKeyPairV2.generate(selection: .experimentalV2)
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupId,
             memberHandle: owner.id,
             groupSigningKey: ownerKey,
-            groupAgreementKey: try AgreementKeyPair.generate(),
+            groupAgreementKey: try GroupAgreementKeyPairV2.generate(selection: .experimentalV2),
             issuedAt: signedAt,
             expiresAt: signedAt.addingTimeInterval(3_600)
         )

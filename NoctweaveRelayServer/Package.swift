@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -7,8 +7,8 @@ let package = Package(
         .macOS(.v13)
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-nio.git", exact: "2.104.0"),
-        .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2")
+        .package(url: "https://github.com/apple/swift-nio.git", exact: "2.105.3"),
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "5.2.0")
     ],
     targets: [
         .systemLibrary(
@@ -28,7 +28,8 @@ let package = Package(
                 .product(name: "NIOHTTP1", package: "swift-nio"),
                 .product(name: "NIOWebSocket", package: "swift-nio"),
                 .product(name: "Crypto", package: "swift-crypto")
-            ]
+            ],
+            resources: [.copy("Resources/NoctwebOQS")]
         ),
         .testTarget(
             name: "NoctweaveRelayServerTests",
@@ -41,5 +42,6 @@ let package = Package(
                 .product(name: "NIOPosix", package: "swift-nio")
             ]
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

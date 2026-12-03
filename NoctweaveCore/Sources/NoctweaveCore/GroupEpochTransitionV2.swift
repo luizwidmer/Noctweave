@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 private struct StrictGroupEpochTransitionCodingKey: CodingKey {
@@ -52,12 +51,12 @@ public struct GroupEpochTransitionEnvelopeV2: Codable, Equatable, Identifiable {
     }
 
     public init(
-        version: Int = Self.version,
+        version: Int? = nil,
         commit: SignedGroupCommitV2,
         nextState: SignedGroupStateV2,
         providerCommitBytes: Data
     ) {
-        self.version = version
+        self.version = version ?? commit.version
         self.commit = commit
         self.nextState = nextState
         self.providerCommitBytes = providerCommitBytes
@@ -94,12 +93,13 @@ public struct GroupEpochTransitionEnvelopeV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == Self.version,
+        guard let parameters = commit.parameters,
+              version == parameters.version,
               commit.isStructurallyValid,
               nextState.isStructurallyValid,
               !providerCommitBytes.isEmpty,
               providerCommitBytes.count <= NoctweaveGroupArchitectureV2.maximumCommitBytes,
-              Data(SHA256.hash(data: providerCommitBytes)) == commit.providerCommitDigest,
+              parameters.digest(providerCommitBytes) == commit.providerCommitDigest,
               let commitDigest = commit.digest else {
             return false
         }
@@ -118,11 +118,8 @@ public struct GroupEpochTransitionEnvelopeV2: Codable, Equatable, Identifiable {
     }
 
     public var digest: Data? {
-        guard isStructurallyValid,
-              let encoded = try? NoctweaveCoder.encode(self, sortedKeys: true) else {
-            return nil
-        }
-        return Data(SHA256.hash(data: encoded))
+        guard let parameters = commit.parameters, isStructurallyValid else { return nil }
+        return try? parameters.digest(self)
     }
 }
 
@@ -156,7 +153,7 @@ public struct GroupJoinAnchorV2: Codable, Equatable, Identifiable {
 
     public init(
         id: UUID = UUID(),
-        version: Int = Self.version,
+        version: Int? = nil,
         baseState: SignedGroupStateV2,
         destinationMemberHandle: GroupScopedMemberHandleV2,
         destinationCredentialHandle: GroupScopedCredentialHandleV2,
@@ -165,11 +162,10 @@ public struct GroupJoinAnchorV2: Codable, Equatable, Identifiable {
         expiresAt: Date
     ) throws {
         self.id = id
-        self.version = version
+        self.version = version ?? baseState.version
         self.baseState = baseState
-        self.baseStateDigest = Data(SHA256.hash(
-            data: try NoctweaveCoder.encode(baseState, sortedKeys: true)
-        ))
+        guard let digest = baseState.digest else { throw SignedGroupV2Error.invalidStructure }
+        self.baseStateDigest = digest
         self.destinationMemberHandle = destinationMemberHandle
         self.destinationCredentialHandle = destinationCredentialHandle
         self.destinationAdmissionDigest = destinationAdmissionDigest
@@ -231,20 +227,20 @@ public struct GroupJoinAnchorV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == Self.version,
+        guard let parameters = baseState.parameters,
+              version == parameters.version,
               baseState.isStructurallyValid,
-              baseStateDigest.count == SHA256.byteCount,
+              baseStateDigest.count == parameters.digestBytes,
               destinationMemberHandle.isStructurallyValid,
               destinationCredentialHandle.isStructurallyValid,
-              destinationAdmissionDigest.count == SHA256.byteCount,
+              destinationAdmissionDigest.count == parameters.digestBytes,
               issuedAt.timeIntervalSince1970.isFinite,
               expiresAt.timeIntervalSince1970.isFinite,
               expiresAt > issuedAt,
               expiresAt.timeIntervalSince(issuedAt)
-                <= NoctweaveSignedGroupV2.maximumWelcomeLifetimeSeconds,
-              let encoded = try? NoctweaveCoder.encode(baseState, sortedKeys: true) else {
+                <= NoctweaveSignedGroupV2.maximumWelcomeLifetimeSeconds else {
             return false
         }
-        return Data(SHA256.hash(data: encoded)) == baseStateDigest
+        return baseState.digest == baseStateDigest
     }
 }

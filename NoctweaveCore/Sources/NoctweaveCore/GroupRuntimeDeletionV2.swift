@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 private struct StrictGroupRuntimeDeletionCodingKey: CodingKey {
@@ -32,11 +31,11 @@ private func requireExactGroupRuntimeDeletionKeys<Key: CodingKey & CaseIterable>
     }
 }
 
-private func exactGroupDeletionArtifactDigest<T: Encodable>(_ value: T) -> Data? {
-    guard let bytes = try? NoctweaveCoder.encode(value, sortedKeys: true) else {
+func exactGroupDeletionArtifactDigest(_ tombstone: SignedGroupDeletionTombstoneV2) -> Data? {
+    guard let parameters = GroupExperimentalParameters(selection: tombstone.selection) else {
         return nil
     }
-    return Data(SHA256.hash(data: bytes))
+    return try? parameters.digest(tombstone)
 }
 
 public enum GroupDeletionOriginV2: String, Codable, Equatable {
@@ -106,7 +105,7 @@ public struct GroupDeletionConflictEvidenceV2: Codable, Equatable {
 
     public var isStructurallyValid: Bool {
         terminalEpoch > 1
-            && artifactDigest.count == SHA256.byteCount
+            && GroupExperimentalParameters(digestByteCount: artifactDigest.count) != nil
             && observedAt.timeIntervalSince1970.isFinite
     }
 }
@@ -115,7 +114,7 @@ public struct GroupDeletionConflictEvidenceV2: Codable, Equatable {
 /// the exact tombstone. For a local deletion that same artifact is the outbox
 /// until publication is explicitly completed.
 public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
-    public static let version = 2
+    public static let version = 3
     public static let maximumConflictEvidence = 64
 
     public let version: Int
@@ -137,7 +136,7 @@ public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
     }
 
     public init(
-        version: Int = Self.version,
+        version: Int? = nil,
         deletedState: SignedDeletedGroupStateV2,
         origin: GroupDeletionOriginV2,
         publicationState: GroupDeletionPublicationStateV2,
@@ -150,7 +149,7 @@ public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
             throw GroupRuntimeError.invalidDeletion
         }
         self.init(
-            version: version,
+            version: version ?? deletedState.version,
             deletedState: deletedState,
             tombstoneArtifactDigest: artifactDigest,
             origin: origin,
@@ -222,9 +221,11 @@ public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == Self.version,
+        guard let parameters = GroupExperimentalParameters(selection: deletedState.tombstone.selection),
+              version == parameters.version,
+              deletedState.version == version,
               deletedState.isStructurallyValid,
-              tombstoneArtifactDigest.count == SHA256.byteCount,
+              tombstoneArtifactDigest.count == parameters.digestBytes,
               tombstoneArtifactDigest == exactGroupDeletionArtifactDigest(
                   deletedState.tombstone
               ),
@@ -236,6 +237,7 @@ public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
                   $0.isStructurallyValid
                       && $0.groupId == deletedState.tombstone.groupId
                       && $0.terminalEpoch == deletedState.tombstone.deletedEpoch
+                      && $0.artifactDigest.count == parameters.digestBytes
               }),
               updatedAt.timeIntervalSince1970.isFinite,
               updatedAt >= deletedState.observedAt else {
@@ -271,7 +273,8 @@ public struct GroupRuntimeDeletionStateV2: Codable, Equatable {
         artifactDigest: Data,
         observedAt: Date
     ) throws -> GroupRuntimeDeletionStateV2 {
-        guard artifactDigest.count == SHA256.byteCount,
+        guard let parameters = GroupExperimentalParameters(selection: deletedState.tombstone.selection),
+              artifactDigest.count == parameters.digestBytes,
               observedAt.timeIntervalSince1970.isFinite else {
             throw GroupRuntimeError.invalidDeletion
         }

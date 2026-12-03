@@ -41,7 +41,7 @@ public enum NoctweaveSignedGroupV2 {
     public static let maximumWelcomeLifetimeSeconds: TimeInterval = 7 * 24 * 60 * 60
     public static let maximumAdmissionLifetimeSeconds: TimeInterval = 30 * 24 * 60 * 60
     public static let maximumClockSkewSeconds: TimeInterval = 5 * 60
-    public static let signatureBytes = 3_309
+    public static let signatureBytes = GroupExperimentalParameters.experimentalV2.signatureBytes
 }
 
 public enum SignedGroupV2Error: Error, Equatable {
@@ -66,19 +66,10 @@ public enum SignedGroupV2Error: Error, Equatable {
 }
 
 private func requireGroupCredentialAlgorithms(
-    signingPublicKey: Data,
-    agreementPublicKey: Data
-) throws {
-    try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
-        signingPublicKey: signingPublicKey,
-        agreementPublicKey: agreementPublicKey
-    )
-}
-
-private func requireGroupCredentialAlgorithms(
     _ credentials: [GroupMemberCredentialV2]
 ) throws {
-    try GroupCryptographicRuntimeProbeV2.requireAlgorithms(
+    let parameters = credentials.first?.parameters ?? .experimentalV2
+    try parameters.requireAlgorithms(
         signingPublicKey: credentials.first?.signingPublicKey ?? Data(),
         agreementPublicKey: credentials.first?.agreementPublicKey ?? Data()
     )
@@ -87,7 +78,12 @@ private func requireGroupCredentialAlgorithms(
 private func requireGroupCredentialAlgorithms(
     _ admission: GroupCredentialAdmissionV2
 ) throws {
-    try requireGroupCredentialAlgorithms(
+    // Probe both parameter sets selected for this admission before interpreting
+    // a malformed wire key as a peer error.
+    guard let parameters = GroupExperimentalParameters(selection: admission.selection) else {
+        throw SignedGroupV2Error.unsupportedProfile
+    }
+    try parameters.requireAlgorithms(
         signingPublicKey: admission.groupSigningPublicKey,
         agreementPublicKey: admission.groupAgreementPublicKey
     )
@@ -188,7 +184,7 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
 
     public init(
         id: UUID,
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         groupId: UUID,
         memberHandle: GroupScopedMemberHandleV2,
         credentialHandle: GroupScopedCredentialHandleV2,
@@ -201,7 +197,8 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
         credentialPossessionSignature: Data
     ) {
         self.id = id
-        self.version = version
+        self.version = version ?? GroupExperimentalParameters(selection: selection)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.groupId = groupId
         self.memberHandle = memberHandle
         self.credentialHandle = credentialHandle
@@ -253,36 +250,121 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
         groupId: UUID,
         memberHandle: GroupScopedMemberHandleV2,
         credentialHandle: GroupScopedCredentialHandleV2 = .generate(),
-        selection: GroupProtocolSelectionV2 = .currentExperimental,
-        groupSigningKey: SigningKeyPair,
-        groupAgreementKey: AgreementKeyPair,
+        selection: GroupProtocolSelectionV2? = nil,
+        groupSigningKey: GroupSigningKeyPairV2,
+        groupAgreementKey: GroupAgreementKeyPairV2,
         contentTypes: [ContentTypeCapabilityV2] = ProtocolCapabilityManifest.defaultContentTypes,
         issuedAt: Date = Date(),
         expiresAt: Date
     ) throws -> GroupCredentialAdmissionV2 {
-        try requireGroupCredentialAlgorithms(
-            signingPublicKey: groupSigningKey.publicKeyData,
-            agreementPublicKey: groupAgreementKey.publicKeyData
-        )
-        var projection = GroupCredentialAdmissionV2(
+        let selection = selection ?? groupSigningKey.selection
+        guard groupSigningKey.selection == selection,
+              groupAgreementKey.selection == selection else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return try create(
             id: id,
             groupId: groupId,
             memberHandle: memberHandle,
             credentialHandle: credentialHandle,
             selection: selection,
-            groupSigningPublicKey: groupSigningKey.publicKeyData,
-            groupAgreementPublicKey: groupAgreementKey.publicKeyData,
+            signingPublicKey: groupSigningKey.publicKeyData,
+            agreementPublicKey: groupAgreementKey.publicKeyData,
+            contentTypes: contentTypes,
+            issuedAt: issuedAt,
+            expiresAt: expiresAt,
+            sign: groupSigningKey.sign
+        )
+    }
+
+    static func create(
+        id: UUID = UUID(),
+        groupId: UUID,
+        memberHandle: GroupScopedMemberHandleV2,
+        credentialHandle: GroupScopedCredentialHandleV2 = .generate(),
+        selection: GroupProtocolSelectionV2 = .experimentalV2,
+        groupSigningKey: SigningKeyPair,
+        groupAgreementKey: AgreementKeyPair,
+        contentTypes: [ContentTypeCapabilityV2] = ProtocolCapabilityManifest.defaultContentTypes,
+        issuedAt: Date = Date(),
+        expiresAt: Date
+    ) throws -> Self {
+        try create(
+            id: id,
+            groupId: groupId,
+            memberHandle: memberHandle,
+            credentialHandle: credentialHandle,
+            selection: selection,
+            groupSigningKey: GroupSigningKeyPairV2(archived: groupSigningKey),
+            groupAgreementKey: GroupAgreementKeyPairV2(archived: groupAgreementKey),
+            contentTypes: contentTypes,
+            issuedAt: issuedAt,
+            expiresAt: expiresAt
+        )
+    }
+
+    static func createExperimentalV3(
+        groupId: UUID,
+        memberHandle: GroupScopedMemberHandleV2,
+        contentTypes: [ContentTypeCapabilityV2] = ProtocolCapabilityManifest.defaultContentTypes,
+        issuedAt: Date = Date(),
+        expiresAt: Date
+    ) throws -> (admission: Self, signingKey: GroupSigningKeyPairV2, agreementKey: GroupAgreementKeyPairV2) {
+        let signingKey = try GroupSigningKeyPairV2.generate(selection: .experimentalV3)
+        let agreementKey = try GroupAgreementKeyPairV2.generate(selection: .experimentalV3)
+        let admission = try create(
+            id: UUID(),
+            groupId: groupId,
+            memberHandle: memberHandle,
+            credentialHandle: .generate(),
+            selection: .experimentalV3,
+            groupSigningKey: signingKey,
+            groupAgreementKey: agreementKey,
+            contentTypes: contentTypes,
+            issuedAt: issuedAt,
+            expiresAt: expiresAt
+        )
+        return (admission, signingKey, agreementKey)
+    }
+
+    private static func create(
+        id: UUID,
+        groupId: UUID,
+        memberHandle: GroupScopedMemberHandleV2,
+        credentialHandle: GroupScopedCredentialHandleV2,
+        selection: GroupProtocolSelectionV2,
+        signingPublicKey: Data,
+        agreementPublicKey: Data,
+        contentTypes: [ContentTypeCapabilityV2],
+        issuedAt: Date,
+        expiresAt: Date,
+        sign: (Data) throws -> Data
+    ) throws -> Self {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        var projection = GroupCredentialAdmissionV2(
+            id: id,
+            version: parameters.version,
+            groupId: groupId,
+            memberHandle: memberHandle,
+            credentialHandle: credentialHandle,
+            selection: selection,
+            groupSigningPublicKey: signingPublicKey,
+            groupAgreementPublicKey: agreementPublicKey,
             contentTypes: contentTypes,
             issuedAt: issuedAt,
             expiresAt: expiresAt,
             credentialPossessionSignature: Data()
         )
+        try requireGroupCredentialAlgorithms(projection)
         guard projection.isStructurallyValid(excludingSignature: true),
               let digest = projection.payloadDigest else {
             throw SignedGroupV2Error.invalidStructure
         }
         projection = GroupCredentialAdmissionV2(
             id: projection.id,
+            version: projection.version,
             groupId: projection.groupId,
             memberHandle: projection.memberHandle,
             credentialHandle: projection.credentialHandle,
@@ -292,8 +374,9 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
             contentTypes: projection.contentTypes,
             issuedAt: projection.issuedAt,
             expiresAt: projection.expiresAt,
-            credentialPossessionSignature: try groupSigningKey.sign(
+            credentialPossessionSignature: try sign(
                 try GroupAdmissionProjectionSignatureContextV2(
+                    purpose: "Noctweave/group-credential-admission-projection/v\(parameters.version)",
                     groupId: groupId,
                     memberHandle: memberHandle,
                     credentialHandle: credentialHandle,
@@ -310,11 +393,12 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
     }
 
     public var digest: Data? {
-        guard isStructurallyValid,
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              isStructurallyValid,
               let encoded = try? NoctweaveCoder.encode(self, sortedKeys: true) else {
             return nil
         }
-        return Data(SHA256.hash(data: encoded))
+        return parameters.digest(encoded)
     }
 
     public var isStructurallyValid: Bool {
@@ -328,7 +412,8 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
         now: Date = Date()
     ) throws -> GroupCredentialAdmissionV2 {
         try requireGroupCredentialAlgorithms(self)
-        guard isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
         guard groupId == expectedGroupId,
               memberHandle == expectedMemberHandle,
               selection == expectedSelection else {
@@ -338,9 +423,10 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
               issuedAt <= now.addingTimeInterval(NoctweaveSignedGroupV2.maximumClockSkewSeconds),
               now < expiresAt,
               let digest = payloadDigest,
-              try SigningKeyPair.verifyThrowing(
+              try parameters.signatureAlgorithm.verify(
                   signature: credentialPossessionSignature,
                   data: try GroupAdmissionProjectionSignatureContextV2(
+                      purpose: "Noctweave/group-credential-admission-projection/v\(parameters.version)",
                       groupId: groupId,
                       memberHandle: memberHandle,
                       credentialHandle: credentialHandle,
@@ -354,7 +440,11 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
     }
 
     fileprivate var payloadDigest: Data? {
-        try? SignedGroupV2Hash.digest(payload)
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              let encoded = try? NoctweaveCoder.encode(payload, sortedKeys: true) else {
+            return nil
+        }
+        return parameters.digest(encoded)
     }
 
     fileprivate var payload: GroupCredentialAdmissionPayloadV2 {
@@ -374,13 +464,14 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
     }
 
     private func isStructurallyValid(excludingSignature: Bool) -> Bool {
-        version == NoctweaveSignedGroupV2.version
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            return false
+        }
+        return version == parameters.version
             && memberHandle.isStructurallyValid
             && credentialHandle.isStructurallyValid
-            && selection.isStructurallyValid
-            && selection == .currentExperimental
-            && SigningKeyPair.isValidPublicKey(groupSigningPublicKey)
-            && AgreementKeyPair.isValidPublicKey(groupAgreementPublicKey)
+            && (try? parameters.signatureAlgorithm.isValidPublicKey(groupSigningPublicKey)) == true
+            && (try? parameters.agreementAlgorithm.isValidPublicKey(groupAgreementPublicKey)) == true
             && !contentTypes.isEmpty
             && contentTypes.count
                 <= NoctweaveArchitectureV2.maximumContentTypeCapabilities
@@ -397,7 +488,7 @@ public struct GroupCredentialAdmissionV2: Codable, Equatable, Identifiable {
             && expiresAt.timeIntervalSince(issuedAt)
                 <= NoctweaveSignedGroupV2.maximumAdmissionLifetimeSeconds
             && (excludingSignature
-                || credentialPossessionSignature.count == NoctweaveSignedGroupV2.signatureBytes)
+                || credentialPossessionSignature.count == parameters.signatureBytes)
     }
 }
 
@@ -411,6 +502,10 @@ public struct GroupMemberCredentialV2: Codable, Equatable, Identifiable {
     public let contentTypes: [ContentTypeCapabilityV2]
     public let addedEpoch: UInt64
     public let removedEpoch: UInt64?
+
+    var parameters: GroupExperimentalParameters? {
+        GroupExperimentalParameters(digestByteCount: admissionDigest.count)
+    }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case memberHandle
@@ -468,7 +563,7 @@ public struct GroupMemberCredentialV2: Codable, Equatable, Identifiable {
             addedEpoch: try values.decode(UInt64.self, forKey: .addedEpoch),
             removedEpoch: try values.decodeIfPresent(UInt64.self, forKey: .removedEpoch)
         )
-        try requireGroupCredentialAlgorithms(
+        try parameters?.requireAlgorithms(
             signingPublicKey: signingPublicKey,
             agreementPublicKey: agreementPublicKey
         )
@@ -499,11 +594,11 @@ public struct GroupMemberCredentialV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        memberHandle.isStructurallyValid
+        guard let parameters else { return false }
+        return memberHandle.isStructurallyValid
             && credentialHandle.isStructurallyValid
-            && admissionDigest.count == 32
-            && SigningKeyPair.isValidPublicKey(signingPublicKey)
-            && AgreementKeyPair.isValidPublicKey(agreementPublicKey)
+            && (try? parameters.signatureAlgorithm.isValidPublicKey(signingPublicKey)) == true
+            && (try? parameters.agreementAlgorithm.isValidPublicKey(agreementPublicKey)) == true
             && !contentTypes.isEmpty
             && contentTypes.count
                 <= NoctweaveArchitectureV2.maximumContentTypeCapabilities
@@ -558,6 +653,14 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
     public let createdAt: Date
     public let signature: Data
 
+    var selection: GroupProtocolSelectionV2 {
+        GroupProtocolSelectionV2(profile: profile, cipherSuite: cipherSuite)
+    }
+
+    var parameters: GroupExperimentalParameters? {
+        GroupExperimentalParameters(selection: selection)
+    }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case id
         case version
@@ -582,7 +685,7 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
 
     public init(
         id: UUID,
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         profile: GroupProtocolProfile,
         cipherSuite: String,
         groupId: UUID,
@@ -603,6 +706,8 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
     ) {
         self.id = id
         self.version = version
+            ?? GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.profile = profile
         self.cipherSuite = cipherSuite
         self.groupId = groupId
@@ -699,12 +804,17 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
         authorCredentialHandle: GroupScopedCredentialHandleV2,
         providerCommitDigest: Data,
         idempotencyKey: Data,
-        signingKey: SigningKeyPair,
+        signingKey: GroupSigningKeyPairV2,
         createdAt: Date = Date()
     ) throws -> SignedGroupCommitV2 {
         guard currentState.epoch < UInt64.max else { throw SignedGroupV2Error.staleEpoch }
+        guard let parameters = currentState.parameters,
+              signingKey.selection == parameters.selection else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
         var commit = SignedGroupCommitV2(
             id: id,
+            version: parameters.version,
             profile: currentState.profile,
             cipherSuite: currentState.cipherSuite,
             groupId: currentState.groupId,
@@ -736,6 +846,7 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
         let digest = try commit.commitDigest()
         commit = SignedGroupCommitV2(
             id: commit.id,
+            version: commit.version,
             profile: commit.profile,
             cipherSuite: commit.cipherSuite,
             groupId: commit.groupId,
@@ -768,19 +879,22 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == NoctweaveSignedGroupV2.version,
-              profile == NoctweaveSignedGroupV2.experimentalProfile,
-              cipherSuite == NoctweaveSignedGroupV2.experimentalCipherSuite,
+        guard let parameters,
+              version == parameters.version,
               baseEpoch > 0,
               baseEpoch < UInt64.max,
               nextEpoch == baseEpoch + 1,
-              previousTranscriptHash.count == 32,
+              previousTranscriptHash.count == parameters.digestBytes,
               authorCredentialHandle.isStructurallyValid,
-              providerCommitDigest.count == 32,
+              providerCommitDigest.count == parameters.digestBytes,
               idempotencyKey.count == 32,
               createdAt.timeIntervalSince1970.isFinite,
-              admissionProjection?.isStructurallyValid ?? true,
-              signature.count == NoctweaveSignedGroupV2.signatureBytes,
+              admissionProjection.map({
+                  $0.selection.profile == profile
+                      && $0.selection.cipherSuite == cipherSuite
+                      && $0.isStructurallyValid
+              }) ?? true,
+              signature.count == parameters.signatureBytes,
               let encoded = try? NoctweaveCoder.encode(payload, sortedKeys: true),
               encoded.count <= NoctweaveGroupArchitectureV2.maximumCommitBytes else {
             return false
@@ -846,7 +960,8 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
     }
 
     private func commitDigest() throws -> Data {
-        try SignedGroupV2Hash.digest(payload)
+        guard let parameters else { throw SignedGroupV2Error.unsupportedProfile }
+        return try parameters.digest(payload)
     }
 
     private func validateTransition(
@@ -866,13 +981,16 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
               groupId == currentState.groupId else {
             throw SignedGroupV2Error.invalidContext
         }
+        guard let parameters, version == parameters.version else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
         guard baseEpoch == currentState.epoch, nextEpoch == currentState.epoch + 1 else {
             throw SignedGroupV2Error.staleEpoch
         }
         guard previousTranscriptHash == currentState.confirmedTranscriptHash else {
             throw SignedGroupV2Error.transcriptMismatch
         }
-        guard providerCommitDigest.count == 32,
+        guard providerCommitDigest.count == parameters.digestBytes,
               idempotencyKey.count == 32 else {
             throw SignedGroupV2Error.invalidStructure
         }
@@ -910,7 +1028,7 @@ public struct SignedGroupCommitV2: Codable, Equatable, Identifiable {
                       nextEpoch: nextEpoch,
                       commitDigest: digest
                   ).signableData()
-            guard try SigningKeyPair.verifyThrowing(
+            guard try parameters.signatureAlgorithm.verify(
                 signature: signature,
                 data: signatureData,
                 publicKeyData: actorLeaf.signingPublicKey
@@ -997,7 +1115,7 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
 
     public init(
         id: UUID,
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         operation: SignedGroupCommitOperationV2 = .deleteGroup,
         selection: GroupProtocolSelectionV2,
         groupId: UUID,
@@ -1011,7 +1129,8 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
         signature: Data
     ) {
         self.id = id
-        self.version = version
+        self.version = version ?? GroupExperimentalParameters(selection: selection)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.operation = operation
         self.selection = selection
         self.groupId = groupId
@@ -1065,14 +1184,16 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
         authorCredentialHandle: GroupScopedCredentialHandleV2,
         reasonDigest: Data? = nil,
         idempotencyKey: Data,
-        signingKey: SigningKeyPair,
+        signingKey: GroupSigningKeyPairV2,
         createdAt: Date = Date()
     ) throws -> SignedGroupDeletionTombstoneV2 {
         try requireGroupCredentialAlgorithms(currentState.memberCredentials)
-        guard currentState.isStructurallyValid,
+        guard let parameters = currentState.parameters,
+              signingKey.selection == parameters.selection,
+              currentState.isStructurallyValid,
               currentState.epoch < UInt64.max,
               idempotencyKey.count == 32,
-              reasonDigest?.count ?? 32 == 32,
+              reasonDigest.map({ $0.count == parameters.digestBytes }) ?? true,
               createdAt >= currentState.signedAt,
               let authorLeaf = currentState.activeCredentials.first(where: {
                   $0.credentialHandle == authorCredentialHandle
@@ -1084,16 +1205,10 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
               authorLeaf.signingPublicKey == signingKey.publicKeyData else {
             throw SignedGroupV2Error.unauthorized
         }
-        let selection = GroupProtocolSelectionV2(
-            profile: currentState.profile,
-            cipherSuite: currentState.cipherSuite
-        )
-        guard selection.isStructurallyValid else {
-            throw SignedGroupV2Error.unsupportedProfile
-        }
         var tombstone = SignedGroupDeletionTombstoneV2(
             id: id,
-            selection: selection,
+            version: parameters.version,
+            selection: parameters.selection,
             groupId: currentState.groupId,
             baseEpoch: currentState.epoch,
             deletedEpoch: currentState.epoch + 1,
@@ -1107,6 +1222,7 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
         let digest = try tombstone.tombstoneDigest()
         tombstone = SignedGroupDeletionTombstoneV2(
             id: tombstone.id,
+            version: tombstone.version,
             selection: tombstone.selection,
             groupId: tombstone.groupId,
             baseEpoch: tombstone.baseEpoch,
@@ -1131,18 +1247,18 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        version == NoctweaveSignedGroupV2.version
+        guard let parameters = GroupExperimentalParameters(selection: selection) else { return false }
+        return version == parameters.version
             && operation == .deleteGroup
-            && selection.isStructurallyValid
             && baseEpoch > 0
             && baseEpoch < UInt64.max
             && deletedEpoch == baseEpoch + 1
-            && previousTranscriptHash.count == 32
+            && previousTranscriptHash.count == parameters.digestBytes
             && authorCredentialHandle.isStructurallyValid
-            && reasonDigest?.count ?? 32 == 32
+            && (reasonDigest.map { $0.count == parameters.digestBytes } ?? true)
             && idempotencyKey.count == 32
             && createdAt.timeIntervalSince1970.isFinite
-            && signature.count == NoctweaveSignedGroupV2.signatureBytes
+            && signature.count == parameters.signatureBytes
     }
 
     public var digest: Data? {
@@ -1154,7 +1270,8 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
         observedAt: Date
     ) throws -> SignedGroupDeletionTombstoneV2 {
         try requireGroupCredentialAlgorithms(currentState.memberCredentials)
-        guard isStructurallyValid,
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              isStructurallyValid,
               currentState.isStructurallyValid else {
             throw SignedGroupV2Error.invalidStructure
         }
@@ -1183,7 +1300,7 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
               }),
               currentState.permissions.allows(.deleteGroup, for: authorUser.role),
               let digest,
-              try SigningKeyPair.verifyThrowing(
+              try parameters.signatureAlgorithm.verify(
                   signature: signature,
                   data: try GroupDeletionSignatureContextV2(
                       groupId: groupId,
@@ -1215,7 +1332,10 @@ public struct SignedGroupDeletionTombstoneV2: Codable, Equatable, Identifiable {
     }
 
     private func tombstoneDigest() throws -> Data {
-        try SignedGroupV2Hash.digest(payload)
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return try parameters.digest(payload)
     }
 }
 
@@ -1241,13 +1361,13 @@ public struct SignedDeletedGroupStateV2: Codable, Equatable, Identifiable {
     }
 
     public init(
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         tombstone: SignedGroupDeletionTombstoneV2,
         tombstoneDigest: Data,
         terminalTranscriptHash: Data,
         observedAt: Date
     ) {
-        self.version = version
+        self.version = version ?? tombstone.version
         self.tombstone = tombstone
         self.tombstoneDigest = tombstoneDigest
         self.terminalTranscriptHash = terminalTranscriptHash
@@ -1287,6 +1407,7 @@ public struct SignedDeletedGroupStateV2: Codable, Equatable, Identifiable {
             throw SignedGroupV2Error.invalidStructure
         }
         let state = SignedDeletedGroupStateV2(
+            version: tombstone.version,
             tombstone: tombstone,
             tombstoneDigest: digest,
             terminalTranscriptHash: try terminalHash(
@@ -1299,11 +1420,12 @@ public struct SignedDeletedGroupStateV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == NoctweaveSignedGroupV2.version,
+        guard let parameters = GroupExperimentalParameters(selection: tombstone.selection),
+              version == parameters.version,
               tombstone.isStructurallyValid,
               tombstone.digest == tombstoneDigest,
-              tombstoneDigest.count == 32,
-              terminalTranscriptHash.count == 32,
+              tombstoneDigest.count == parameters.digestBytes,
+              terminalTranscriptHash.count == parameters.digestBytes,
               observedAt.timeIntervalSince1970.isFinite,
               tombstone.createdAt <= observedAt.addingTimeInterval(
                   NoctweaveSignedGroupV2.maximumClockSkewSeconds
@@ -1353,7 +1475,10 @@ public struct SignedDeletedGroupStateV2: Codable, Equatable, Identifiable {
         tombstone: SignedGroupDeletionTombstoneV2,
         tombstoneDigest: Data
     ) throws -> Data {
-        try SignedGroupV2Hash.digest(
+        guard let parameters = GroupExperimentalParameters(selection: tombstone.selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return try parameters.digest(
             GroupDeletionTerminalTranscriptV2(
                 selection: tombstone.selection,
                 groupId: tombstone.groupId,
@@ -1383,6 +1508,14 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
     public let signedAt: Date
     public let signature: Data
 
+    var selection: GroupProtocolSelectionV2 {
+        GroupProtocolSelectionV2(profile: profile, cipherSuite: cipherSuite)
+    }
+
+    var parameters: GroupExperimentalParameters? {
+        GroupExperimentalParameters(selection: selection)
+    }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case version
         case profile
@@ -1402,7 +1535,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
     }
 
     public init(
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         profile: GroupProtocolProfile,
         cipherSuite: String,
         groupId: UUID,
@@ -1419,6 +1552,8 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
         signature: Data
     ) {
         self.version = version
+            ?? GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.profile = profile
         self.cipherSuite = cipherSuite
         self.groupId = groupId
@@ -1498,23 +1633,26 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
         permissions: GroupPermissionPolicy = .default,
         metadataDigest: Data? = nil,
         providerGenesisDigest: Data,
-        signingKey: SigningKeyPair,
+        signingKey: GroupSigningKeyPairV2,
         signedAt: Date = Date()
     ) throws -> SignedGroupStateV2 {
-        let profile = NoctweaveSignedGroupV2.experimentalProfile
-        let cipherSuite = NoctweaveSignedGroupV2.experimentalCipherSuite
-        guard creator.id == creatorAdmission.memberHandle,
+        let selection = creatorAdmission.selection
+        let profile = selection.profile
+        let cipherSuite = selection.cipherSuite
+        guard let parameters = GroupExperimentalParameters(selection: selection),
+              signingKey.selection == selection,
+              creator.id == creatorAdmission.memberHandle,
               creator.role == .owner,
               creator.addedEpoch == 1,
               creator.removedEpoch == nil,
-              providerGenesisDigest.count == 32,
+              providerGenesisDigest.count == parameters.digestBytes,
               signedAt.timeIntervalSince1970.isFinite else {
             throw SignedGroupV2Error.invalidTransition
         }
         let verifiedAdmission = try creatorAdmission.verified(
             forGroupId: groupId,
             memberHandle: creator.id,
-            selection: .currentExperimental,
+            selection: selection,
             now: signedAt
         )
         guard verifiedAdmission.groupSigningPublicKey == signingKey.publicKeyData else {
@@ -1560,7 +1698,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
         _ commit: SignedGroupCommitV2,
         to currentState: SignedGroupStateV2,
         observedAt: Date,
-        signingKey: SigningKeyPair
+        signingKey: GroupSigningKeyPairV2
     ) throws -> SignedGroupStateV2 {
         _ = try commit.verifiedTransition(
             from: currentState,
@@ -1615,16 +1753,17 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == NoctweaveSignedGroupV2.version,
+        guard let parameters,
+              version == parameters.version,
               epoch > 0,
-              previousTranscriptHash?.count ?? 32 == 32,
+              previousTranscriptHash.map({ $0.count == parameters.digestBytes }) ?? true,
               (epoch == 1 ? previousTranscriptHash == nil : previousTranscriptHash != nil),
               authorCredentialHandle.isStructurallyValid,
-              commitDigest.count == 32,
-              confirmedTranscriptHash.count == 32,
+              commitDigest.count == parameters.digestBytes,
+              confirmedTranscriptHash.count == parameters.digestBytes,
               signedAt.timeIntervalSince1970.isFinite,
-              signature.count == NoctweaveSignedGroupV2.signatureBytes,
-              let expectedHash = try? SignedGroupV2Hash.digest(transcriptPayload),
+              signature.count == parameters.signatureBytes,
+              let expectedHash = try? parameters.digest(transcriptPayload),
               expectedHash == confirmedTranscriptHash,
               let encoded = try? NoctweaveCoder.encode(transcriptPayload, sortedKeys: true),
               encoded.count <= NoctweaveSignedGroupV2.maximumStateBytes else {
@@ -1642,8 +1781,8 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
     }
 
     public var digest: Data? {
-        guard let data = try? NoctweaveCoder.encode(self, sortedKeys: true) else { return nil }
-        return Data(SHA256.hash(data: data))
+        guard let parameters else { return nil }
+        return try? parameters.digest(self)
     }
 
     public func verified(
@@ -1665,7 +1804,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
               ) else {
             throw SignedGroupV2Error.invalidTimestamp
         }
-        guard isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
+        guard let parameters, isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
         let authorKey: Data
         if let previousState {
             guard previousState.epoch < UInt64.max,
@@ -1745,7 +1884,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
             transcriptHash: confirmedTranscriptHash,
             commitDigest: commitDigest
         ).signableData()
-        guard try SigningKeyPair.verifyThrowing(
+        guard try parameters.signatureAlgorithm.verify(
             signature: signature,
             data: signatureData,
             publicKeyData: authorKey
@@ -1785,9 +1924,13 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
         metadataDigest: Data?,
         authorCredentialHandle: GroupScopedCredentialHandleV2,
         commitDigest: Data,
-        signingKey: SigningKeyPair,
+        signingKey: GroupSigningKeyPairV2,
         signedAt: Date
     ) throws -> SignedGroupStateV2 {
+        guard let parameters = GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite),
+              signingKey.selection == parameters.selection else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
         let orderedMembers = members.sorted { $0.id.rawValue < $1.id.rawValue }
         let orderedLeaves = memberCredentials.sorted { $0.credentialHandle.rawValue < $1.credentialHandle.rawValue }
         try SignedGroupStateValidatorV2.validate(
@@ -1800,7 +1943,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
             metadataDigest: metadataDigest
         )
         let payload = GroupStateTranscriptPayloadV2(
-            version: NoctweaveSignedGroupV2.version,
+            version: parameters.version,
             profile: profile,
             cipherSuite: cipherSuite,
             groupId: groupId,
@@ -1814,7 +1957,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
             commitDigest: commitDigest,
             signedAt: signedAt
         )
-        let transcriptHash = try SignedGroupV2Hash.digest(payload)
+        let transcriptHash = try parameters.digest(payload)
         let signatureData = try GroupStateSignatureContextV2(
             groupId: groupId,
             profile: profile,
@@ -1823,6 +1966,7 @@ public struct SignedGroupStateV2: Codable, Equatable, Identifiable {
             commitDigest: commitDigest
         ).signableData()
         return SignedGroupStateV2(
+            version: parameters.version,
             profile: profile,
             cipherSuite: cipherSuite,
             groupId: groupId,
@@ -1878,7 +2022,7 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
 
     public init(
         id: UUID,
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         profile: GroupProtocolProfile,
         cipherSuite: String,
         groupId: UUID,
@@ -1895,6 +2039,8 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
     ) {
         self.id = id
         self.version = version
+            ?? GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.profile = profile
         self.cipherSuite = cipherSuite
         self.groupId = groupId
@@ -1954,12 +2100,14 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
         state: SignedGroupStateV2,
         destinationCredentialHandle: GroupScopedCredentialHandleV2,
         encryptedWelcome: Data,
-        signingKey: SigningKeyPair,
+        signingKey: GroupSigningKeyPairV2,
         createdAt: Date = Date(),
         expiresAt: Date
     ) throws -> SignedGroupWelcomeV2 {
         try requireGroupCredentialAlgorithms(state.memberCredentials)
-        guard state.isStructurallyValid,
+        guard let parameters = state.parameters,
+              signingKey.selection == parameters.selection,
+              state.isStructurallyValid,
               let author = state.transitionAuthorCredential,
               author.signingPublicKey == signingKey.publicKeyData,
               let destination = state.activeCredentials.first(where: {
@@ -1969,6 +2117,7 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
         }
         var welcome = SignedGroupWelcomeV2(
             id: id,
+            version: parameters.version,
             profile: state.profile,
             cipherSuite: state.cipherSuite,
             groupId: state.groupId,
@@ -1988,6 +2137,7 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
         }
         welcome = SignedGroupWelcomeV2(
             id: welcome.id,
+            version: welcome.version,
             profile: welcome.profile,
             cipherSuite: welcome.cipherSuite,
             groupId: welcome.groupId,
@@ -2014,7 +2164,8 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
         now: Date = Date()
     ) throws -> SignedGroupWelcomeV2 {
         try requireGroupCredentialAlgorithms(state.memberCredentials)
-        guard isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
+        guard let parameters = GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite),
+              isStructurallyValid else { throw SignedGroupV2Error.invalidStructure }
         guard now.timeIntervalSince1970.isFinite,
               createdAt <= now.addingTimeInterval(NoctweaveSignedGroupV2.maximumClockSkewSeconds),
               now < expiresAt else {
@@ -2038,7 +2189,7 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
               author.credentialHandle == authorCredentialHandle else {
             throw SignedGroupV2Error.unknownAuthor
         }
-        guard try SigningKeyPair.verifyThrowing(
+        guard try parameters.signatureAlgorithm.verify(
             signature: signature,
             data: try signatureContext().signableData(),
             publicKeyData: author.signingPublicKey
@@ -2049,15 +2200,16 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
     }
 
     private func isStructurallyValid(excludingSignature: Bool) -> Bool {
-        version == NoctweaveSignedGroupV2.version
-            && profile == NoctweaveSignedGroupV2.experimentalProfile
-            && cipherSuite == NoctweaveSignedGroupV2.experimentalCipherSuite
+        guard let parameters = GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite) else {
+            return false
+        }
+        return version == parameters.version
             && epoch > 0
-            && stateTranscriptHash.count == 32
-            && commitDigest.count == 32
+            && stateTranscriptHash.count == parameters.digestBytes
+            && commitDigest.count == parameters.digestBytes
             && authorCredentialHandle.isStructurallyValid
             && destinationCredentialHandle.isStructurallyValid
-            && destinationAdmissionDigest.count == 32
+            && destinationAdmissionDigest.count == parameters.digestBytes
             && !encryptedWelcome.isEmpty
             && encryptedWelcome.count <= NoctweaveGroupArchitectureV2.maximumWelcomeBytes
             && createdAt.timeIntervalSince1970.isFinite
@@ -2065,11 +2217,14 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
             && expiresAt > createdAt
             && expiresAt.timeIntervalSince(createdAt)
                 <= NoctweaveSignedGroupV2.maximumWelcomeLifetimeSeconds
-            && (excludingSignature || signature.count == NoctweaveSignedGroupV2.signatureBytes)
+            && (excludingSignature || signature.count == parameters.signatureBytes)
     }
 
     private func signatureContext() throws -> GroupWelcomeSignatureContextV2 {
-        GroupWelcomeSignatureContextV2(
+        guard let parameters = GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return GroupWelcomeSignatureContextV2(
             id: id,
             profile: profile,
             cipherSuite: cipherSuite,
@@ -2080,7 +2235,7 @@ public struct SignedGroupWelcomeV2: Codable, Equatable, Identifiable {
             authorCredentialHandle: authorCredentialHandle,
             destinationCredentialHandle: destinationCredentialHandle,
             destinationAdmissionDigest: destinationAdmissionDigest,
-            encryptedWelcomeDigest: SignedGroupV2Hash.digest(encryptedWelcome),
+            encryptedWelcomeDigest: parameters.digest(encryptedWelcome),
             createdAt: createdAt,
             expiresAt: expiresAt
         )
@@ -2097,11 +2252,13 @@ private enum SignedGroupStateValidatorV2 {
         permissions: GroupPermissionPolicy,
         metadataDigest: Data?
     ) throws {
-        try requireGroupCredentialAlgorithms(memberCredentials)
-        guard profile == NoctweaveSignedGroupV2.experimentalProfile,
-              cipherSuite == NoctweaveSignedGroupV2.experimentalCipherSuite else {
+        guard let parameters = GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite) else {
             throw SignedGroupV2Error.unsupportedProfile
         }
+        try parameters.requireAlgorithms(
+            signingPublicKey: memberCredentials.first?.signingPublicKey ?? Data(),
+            agreementPublicKey: memberCredentials.first?.agreementPublicKey ?? Data()
+        )
         guard epoch > 0,
               !members.isEmpty,
               members.count <= NoctweaveGroupArchitectureV2.maximumMembers,
@@ -2113,14 +2270,15 @@ private enum SignedGroupStateValidatorV2 {
               Set(memberCredentials.map(\.signingPublicKey)).count == memberCredentials.count,
               Set(memberCredentials.map(\.agreementPublicKey)).count == memberCredentials.count,
               permissions.isStructurallyValid,
-              metadataDigest?.count ?? 32 == 32,
+              metadataDigest.map({ $0.count == parameters.digestBytes }) ?? true,
               members.allSatisfy({
                   $0.isStructurallyValid
                       && $0.addedEpoch <= epoch
                       && ($0.removedEpoch.map { $0 <= epoch } ?? true)
               }),
               memberCredentials.allSatisfy({
-                  $0.isStructurallyValid
+                  $0.parameters == parameters
+                      && $0.isStructurallyValid
                       && $0.addedEpoch <= epoch
                       && ($0.removedEpoch.map { $0 <= epoch } ?? true)
               }) else {
@@ -2343,8 +2501,7 @@ private enum SignedGroupTransitionValidatorV2 {
             guard proposedMembers == currentState.members,
                   proposedCredentials == currentState.memberCredentials,
                   proposedPermissions == currentState.permissions,
-                  proposedMetadataDigest != currentState.metadataDigest,
-                  proposedMetadataDigest?.count ?? 32 == 32 else {
+                  proposedMetadataDigest != currentState.metadataDigest else {
                 throw SignedGroupV2Error.invalidTransition
             }
 
@@ -2453,7 +2610,7 @@ fileprivate struct GroupCredentialAdmissionPayloadV2: Encodable {
 }
 
 private struct GroupAdmissionProjectionSignatureContextV2: Encodable {
-    let purpose = "Noctweave/group-credential-admission-projection/v2"
+    let purpose: String
     let groupId: UUID
     let memberHandle: GroupScopedMemberHandleV2
     let credentialHandle: GroupScopedCredentialHandleV2
@@ -2571,14 +2728,4 @@ private struct GroupWelcomeSignatureContextV2: Encodable {
     let createdAt: Date
     let expiresAt: Date
     func signableData() throws -> Data { try NoctweaveCoder.encode(self, sortedKeys: true) }
-}
-
-private enum SignedGroupV2Hash {
-    static func digest<T: Encodable>(_ value: T) throws -> Data {
-        Data(SHA256.hash(data: try NoctweaveCoder.encode(value, sortedKeys: true)))
-    }
-
-    static func digest(_ data: Data) -> Data {
-        Data(SHA256.hash(data: data))
-    }
 }

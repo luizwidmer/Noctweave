@@ -7,6 +7,7 @@ import Glibc
 
 enum RelayServerSecureFileIOError: Error {
     case notFound
+    case alreadyExists
     case inaccessible
     case notRegular
     case tooLarge
@@ -125,7 +126,8 @@ enum RelayServerSecureFileIO {
         _ data: Data,
         to fileURL: URL,
         maximumBytes: Int,
-        allowEmpty: Bool = false
+        allowEmpty: Bool = false,
+        replacingExisting: Bool = true
     ) throws {
         guard data.count <= maximumBytes, allowEmpty || !data.isEmpty else {
             throw RelayServerSecureFileIOError.tooLarge
@@ -196,13 +198,19 @@ enum RelayServerSecureFileIO {
 
         let renameResult = temporaryName.withCString { temporary in
             name.withCString { destination in
-                renameat(directory, temporary, directory, destination)
+                if replacingExisting {
+                    return renameat(directory, temporary, directory, destination)
+                }
+                return linkat(directory, temporary, directory, destination, 0)
             }
+        }
+        if !replacingExisting, renameResult != 0, errno == EEXIST {
+            throw RelayServerSecureFileIOError.alreadyExists
         }
         guard renameResult == 0, fsync(directory) == 0 else {
             throw RelayServerSecureFileIOError.inaccessible
         }
-        temporaryExists = false
+        temporaryExists = !replacingExisting
     }
 
     static func unlinkIfPresent(at url: URL) throws {

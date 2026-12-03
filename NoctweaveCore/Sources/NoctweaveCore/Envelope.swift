@@ -341,7 +341,7 @@ public struct DirectEnvelopeV4: Codable, Identifiable, Equatable {
     }
 }
 
-/// Strict group-only application envelope for the experimental v2 profile.
+/// Strict group-only application envelope for an exact experimental profile.
 /// It intentionally contains no endpoint, generation, or relationship data.
 public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
     public static let timestampBucketSeconds: TimeInterval = 300
@@ -360,6 +360,10 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
     public let payload: EncryptedPayload
     public let signature: Data
 
+    var selection: GroupProtocolSelectionV2 {
+        GroupProtocolSelectionV2(profile: profile, cipherSuite: cipherSuite)
+    }
+
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case version
         case profile
@@ -376,7 +380,7 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
     }
 
     public init(
-        version: Int = NoctweaveSignedGroupV2.version,
+        version: Int? = nil,
         profile: GroupProtocolProfile,
         cipherSuite: String,
         groupId: UUID,
@@ -390,6 +394,8 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
         signature: Data
     ) {
         self.version = version
+            ?? GroupExperimentalParameters(profile: profile, cipherSuite: cipherSuite)?.version
+            ?? NoctweaveSignedGroupV2.version
         self.profile = profile
         self.cipherSuite = cipherSuite
         self.groupId = groupId
@@ -449,16 +455,21 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
         messageCounter: UInt64,
         sentAt: Date = Date(),
         payload: EncryptedPayload,
-        signingKey: SigningKeyPair
+        signingKey: GroupSigningKeyPairV2
     ) throws -> GroupApplicationEnvelopeV2 {
+        let selection = signingKey.selection
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
         let bucketedSentAt = Date(
             timeIntervalSince1970: floor(
                 sentAt.timeIntervalSince1970 / timestampBucketSeconds
             ) * timestampBucketSeconds
         )
         var envelope = GroupApplicationEnvelopeV2(
-            profile: NoctweaveSignedGroupV2.experimentalProfile,
-            cipherSuite: NoctweaveSignedGroupV2.experimentalCipherSuite,
+            version: parameters.version,
+            profile: selection.profile,
+            cipherSuite: selection.cipherSuite,
             groupId: groupId,
             epoch: epoch,
             transcriptHash: transcriptHash,
@@ -471,6 +482,7 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
         )
         let signature = try signingKey.sign(envelope.signableData())
         envelope = GroupApplicationEnvelopeV2(
+            version: envelope.version,
             profile: envelope.profile,
             cipherSuite: envelope.cipherSuite,
             groupId: envelope.groupId,
@@ -487,13 +499,36 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
         return envelope
     }
 
+    static func create(
+        groupId: UUID,
+        epoch: UInt64,
+        transcriptHash: Data,
+        senderCredentialHandle: GroupScopedCredentialHandleV2,
+        eventId: UUID = UUID(),
+        messageCounter: UInt64,
+        sentAt: Date = Date(),
+        payload: EncryptedPayload,
+        signingKey: SigningKeyPair
+    ) throws -> Self {
+        try create(
+            groupId: groupId,
+            epoch: epoch,
+            transcriptHash: transcriptHash,
+            senderCredentialHandle: senderCredentialHandle,
+            eventId: eventId,
+            messageCounter: messageCounter,
+            sentAt: sentAt,
+            payload: payload,
+            signingKey: GroupSigningKeyPairV2(archived: signingKey)
+        )
+    }
+
     public var isStructurallyValid: Bool {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else { return false }
         let timestamp = sentAt.timeIntervalSince1970
-        return version == NoctweaveSignedGroupV2.version
-            && profile == NoctweaveSignedGroupV2.experimentalProfile
-            && cipherSuite == NoctweaveSignedGroupV2.experimentalCipherSuite
+        return version == parameters.version
             && epoch > 0
-            && transcriptHash.count == 32
+            && transcriptHash.count == parameters.digestBytes
             && senderCredentialHandle.isStructurallyValid
             && timestamp.isFinite
             && timestamp.truncatingRemainder(dividingBy: Self.timestampBucketSeconds) == 0
@@ -501,7 +536,7 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
             && !payload.ciphertext.isEmpty
             && payload.ciphertext.count <= NoctweaveArchitectureV2.maximumContentPayloadBytes
             && payload.tag.count == 16
-            && signature.count == NoctweaveSignedGroupV2.signatureBytes
+            && signature.count == parameters.signatureBytes
     }
 
     public func signableData() throws -> Data {
@@ -527,12 +562,10 @@ public struct GroupApplicationEnvelopeV2: Codable, Identifiable, Equatable {
         groupCredentialSigningPublicKey: Data
     ) throws -> Bool {
         guard isStructurallyValid,
-              try SigningKeyPair.isValidPublicKeyThrowing(
-                  groupCredentialSigningPublicKey
-              ) else {
+              let parameters = GroupExperimentalParameters(selection: selection) else {
             return false
         }
-        return try SigningKeyPair.verifyThrowing(
+        return try parameters.signatureAlgorithm.verify(
             signature: signature,
             data: try signableData(),
             publicKeyData: groupCredentialSigningPublicKey

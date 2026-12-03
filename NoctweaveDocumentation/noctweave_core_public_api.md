@@ -17,6 +17,23 @@ import NoctweaveCore
 Production applications must use the throwing PQ generation APIs and handle
 entropy, algorithm, decoding, persistence, and network failures explicitly.
 
+## Post-quantum primitives
+
+`MLKEMAlgorithm` offers `.mlKem768` and `.mlKem1024`. Choose the parameter
+set explicitly to generate or import a key pair and to encapsulate to a raw
+public key. The returned `MLKEMKeyPair` uses its parameter set for
+decapsulation. Authenticate the derived session or payload to confirm that both
+peers obtained the same secret.
+
+`MLDSAAlgorithm` offers `.mlDsa65` and `.mlDsa87`. Choose the parameter set
+explicitly to generate or import an `MLDSAKeyPair` or to verify a signature
+against a raw public key. The returned key pair uses its parameter set for
+signing. For either algorithm, `isValidPublicKey` checks the raw key length.
+
+These primitives are available to callers building their own protocol profiles.
+The `AgreementKeyPair` and `SigningKeyPair` primitives retain their
+ML-KEM-768 and ML-DSA-65 encodings for archived v4 verification.
+
 ## Local application state
 
 ```swift
@@ -81,6 +98,146 @@ encrypted-state save gate merges each successful mutation against the latest
 aggregate so awaited work on independent relationships cannot overwrite newer
 state.
 
+## Direct v5 relationships
+
+`DirectV5Bootstrap` implements the four-message proof exchange for a fresh
+relationship. The caller provides the context from a separately authenticated,
+one-use invitation and exchanges frames over a confidential pairing channel.
+Both roles use freshly generated ML-DSA-87 authority and endpoint keys.
+`DirectV5Invitation` creates a compact, expiring commitment and derives the
+context after checking the expected invitation digest and both role keys. The
+caller obtains the expected digest through an independent authenticated
+exchange, then checks that its own local key is the role key in the context.
+
+Call `ClientStateStore.reserveDirectV5Bootstrap(context:role:)` before
+publishing a frame. `recordDirectV5Bootstrap(_:)` records a verified result
+against the matching reservation. The Swift store protects reservations and
+receipts with its encrypted rollback anchor. It rejects reuse of either ID or
+authority across reservations and collisions with legacy relationship and
+conversation IDs across personas. A responder receipt retains the exact
+confirmation bytes. Pending phase state and session roots remain in memory.
+
+`DirectV5RelayPairing` authenticates the invitation and its expiry, reserves the
+fresh IDs in `ClientStateStore`, and drives the proof through an enabled
+rendezvous relay. `DirectV5RelayEnrollment.create` packages the invitation
+with an independent carrier secret. Use `authenticate` with the separately
+authenticated artifact digest and both authority pins, then pass its verified
+invitation, inner digest, and carrier secret to the runner. Call `advance()`
+until the result is
+`.authenticated`. On `.waiting`, apply polling backoff. Retain the actor when
+retrying a lost relay response so it reuses the exact sealed request. The
+default requires TLS. `allowInsecureLoopback` permits an explicit local test
+on `127.0.0.1` or `::1`.
+
+`persistMessageSession` commits the initial directional state and bound
+endpoint signer in the same transaction as the bootstrap receipt. The
+responder's state activates after the relay acknowledges the exact
+confirmation append.
+
+`provisionDeliveryRoutes: true` requires `persistMessageSession: true`
+and waits for both delivery routes to be authenticated and committed before
+returning `.authenticated`. Apply polling backoff on
+`.waitingForDeliveryRoutes`. The independent `DirectV5RelayRouteExchange`
+actor drives the same exchange from an initial message session.
+`ClientStateStore.installDirectV5Routing(_:)` accepts its completion only
+for a matching active session and a reservation held by that live store.
+
+`DirectV5Delivery(relationshipID:client:stateStore:allowInsecureLoopback:)`
+opens one routed v5 session owned by the active local persona. To deliver an
+application payload, call `enqueue(_:transactionID:)` with a stable UUID.
+Then call `publishPending()` to send the stored packet bundle. On an
+interrupted publish, reopen the same anchored store and retry. The runner
+retains packet identity and ciphertext when refreshing expired authorization.
+`maintainReceiveRoute()` extends the live local receive lease when at most
+six hours remain and publishes a signed update to the peer. Call it again
+after an interrupted renewal. The result is `.notDue`,
+`.waitingForPeerRoute` when the update cannot be sent on the peer's current
+route, or `.announced` when the relay has accepted the update packets.
+Pass `allowEarlyRenewal: true` to request an extension before the six-hour
+window.
+`sync(maximumPackets:)` commits a receive page before acknowledging the
+relay, applies authenticated peer lease updates, and returns newly committed
+application payloads. Use `inbox()` to recover
+committed messages after reopening, then call `acknowledgeReceived(through:)`
+once the application has saved them to its history. Public message counters
+are one-based.
+
+The delivery runtime retains exact application envelopes until the
+authenticated peer confirms contiguous delivery. `sync(maximumPackets:)`
+commits the cumulative receipt checkpoint with the inbox and applies valid
+receipts from the peer. `publishPendingReceipt()` explicitly publishes a
+queued receipt and retries its exact packets after an ambiguous response.
+The store bounds unconfirmed envelopes at 32, including a pending send.
+
+Use `DirectV5Delivery.enqueueAttachment(_:mimeType:ttlSeconds:transactionID:)`
+to stage and upload a file of up to 8 MiB to a relay with `nw.media-blobs@1`.
+Use the same transaction ID, bytes, media type, and TTL on retry. The store
+commits the encrypted chunk requests before relay I/O and assigns a counter
+only after validating all storage acknowledgements. `publishPending(transactionID:)`
+then publishes the queued descriptor for that transaction. `retryAttachmentUpload(transactionID:)`
+resumes a staged transaction using its saved ciphertext. `cancelAttachmentUpload(transactionID:)`
+discards an unfinished upload. The relay's retention policy expires any chunks
+it already received.
+
+A committed typed attachment exposes `ReceivedMessage.attachment` metadata.
+Call `DirectV5Delivery.fetchAttachment(at:)` with its one-based inbox counter
+to fetch the authenticated chunks from the same relay. The method verifies the
+full digest before returning bytes. It can read a still-retained blob after
+the messaging route expires. Acknowledging the inbox prefix removes access
+through the delivery API.
+
+`DirectV5RouteRecoveryExchange(relationshipID:client:stateStore:allowInsecureLoopback:)`
+replaces the delivery route pair for an active v5 relationship on its
+existing HTTP relay. It supports expiry of both leases and a durably
+recorded retention gap from `sync(maximumPackets:)` while a lease is live.
+Call `makeInvitation()` on the endpoint eligible to start recovery, share the
+exact bytes through a confidential channel, and call `acceptInvitation(_:)`
+on the other. Both sides poll `advance()` with backoff on
+`.waitingForPeer`. Reopening the exchange with the same protected store
+resumes the anchored attempt during the five-minute invitation lifetime.
+On `.waitingForContinuation`, call `exportContinuation()`, deliver the
+sealed bytes to the other endpoint, and call `acceptContinuation(_:)` on
+the bytes it returns. Repeat until `.installed` or `.replacementRequired`.
+An endpoint can use `exportContinuation(previousAttempt: true)` to help
+its peer finish the most recent completed pair during a newer reservation.
+`.replacementRequired` records the authenticated expired pair as the
+predecessor for a new attempt and disables its delivery and lease operations.
+Complete the proof exchange on both sides, then use `makeInvitation()` and
+`acceptInvitation(_:)` for a fresh pair at the next recovery generation.
+After a usable pair installs, call
+`DirectV5Delivery.replayRecoveredMessages()` to publish retained
+envelopes before starting new sends.
+On `.abandonmentRequired`, call `abandonExpiredAttempt()` to commit and
+export a signed proof and transfer it confidentially. The peer calls
+`acceptAbandonment(_:)` before taking a fresh invitation. A peer that missed
+the original invitation can use `abandonExpiredAttempt(invitationWire:)` with
+the exact expired bytes. The author can recover those bytes locally with
+`exportReservedInvitation()`. `exportAbandonment()` re-exports the last
+locally anchored proof after restart or during a newer attempt.
+The browser and CLI support this exchange and delivery receipt flow.
+
+The CLI's `pair-v5-relay` command drives either role with an initialized
+encrypted state file. Start both roles and exchange their raw 2,592-byte
+authority outputs through an authenticated channel. Send the initiator's
+private enrollment to the responder confidentially and authenticate its
+separate 48-byte digest through an independent channel. Install each artifact
+at its input path atomically and give the private enrollment file mode 0600.
+Keep each process running through route activation. The result reports
+`routes-active`, the fresh IDs, and the transcript hash. Use the CLI's v5
+send, sync, inbox, and maintenance commands for the installed relationship.
+The public CLI requires Direct v5 generation 2 for live relationships and
+gives v4 relationships local history access only. Generation 1 preview state
+requires starting fresh with an independent state file. The optional CLI
+protocol version setting accepts `5`.
+
+`DirectV5MessageSession.start` derives two independent directional chains
+from a verified bootstrap result and requires the local endpoint signer
+bound to that proof. `seal` produces a signed application envelope and
+candidate next state. `open` verifies the expected peer and counter and
+returns the authenticated payload and candidate next state. The caller owns
+the atomic state and message commit before release to the relay or application.
+[Direct v5 bootstrap draft](direct_v5_bootstrap_draft.md)
+
 ## Relay endpoints
 
 Parse explicit schemes rather than guessing transport from a URL:
@@ -93,6 +250,12 @@ let health = try await relay.send(.health())
 
 `RelayClient` verifies that every response repeats the outstanding request ID,
 module, version, and method.
+
+On Apple platforms, `RelayClient` requires TLS 1.3 for `tls://`, `https://`,
+and `wss://` connections. The TLS implementation and peer determine the
+negotiated key agreement group. Verify TLS 1.3 support on relay endpoints
+and their terminators before upgrading clients.
+[Relay operator hardening guide](relay_ops_hardening_guide.md#tls-and-post-quantum-key-agreement)
 
 Noctweave Net uses the same client and exact envelope:
 
@@ -130,8 +293,8 @@ ordinary one-use pairing link over disposable encrypted realtime routes.
 rendezvous, and opaque-route readiness before showing the shortcut. See
 [`pairing_lobby_v1.md`](pairing_lobby_v1.md).
 
-Host-capable relays may opt into experimental `nw.noctweb-data@1`. Swift
-integrations use `NoctwebData*V1` request and receipt models,
+Host-capable relays may opt into experimental `nw.noctweb-data@2`. Swift
+integrations use `NoctwebData*V2` request and receipt models,
 `RelayNoctwebDataStore`, and the corresponding typed `RelayRequest` factories.
 The module exposes bounded document operations rather than SQL and requires
 confidential transport. Record payloads must be canonical AES-256-GCM
@@ -140,12 +303,20 @@ expire, and account requests use an explicit owner namespace. Database
 creation is a separately configured, default-off relay capability; creation
 and account registration also require the relay publisher/access password.
 Its origin, publisher, visitor-account, policy, and metadata boundaries are specified in
-[`noctweb_data_service_v1.md`](noctweb_data_service_v1.md).
+[`noctweb_data_service_v2.md`](noctweb_data_service_v2.md).
 
 Host uploads commit a client-generated release-capability digest and an
-idempotency key. Fetch responses contain exact bytes plus an Ed25519-signed
-`NoctweaveNetHostingReceipt`; callers must verify the receipt signature and
-object digest before using the bytes.
+idempotency key. Fetch responses contain exact bytes and an ML-DSA-87-signed
+`NoctweaveNetHostingReceiptV2`. Verify the receipt against the pinned hosting
+key and check the object digest before using the bytes.
+
+For `nw.net-host@1` name binding, call `bind` with a signed
+`NoctweaveNetHostNameBindingRequestV2`. The ML-DSA-87 signature binds the
+site label, object, SHA-384 publisher head, revision, previous object, exact
+idempotency key, and SHA-384 digest of the destination hosting key. `resolve`
+returns an independently relay-signed `NoctweaveNetHostNameResolutionV3`.
+Verify the resolution, storage receipt, object digest, and signed publisher head
+before using a hosted capsule.
 
 `NoctweaveCore` provides these exact client and wire models. The operational
 passthrough and host runtimes live in the public Linux/Docker
@@ -153,242 +324,18 @@ passthrough and host runtimes live in the public Linux/Docker
 and site-data operations only when its application supplies explicit bounded
 `RelayNoctwebHostStore` and `RelayNoctwebDataStore` instances.
 
-Before pairing, verify the exact relay surface that the selected path needs:
+Before Direct v5 pairing, verify rendezvous and opaque-route support with
+`RelayPairingPreflight.check(client:requirement:)` using `.rendezvous`. The
+check registers and removes temporary relay routes and rendezvous lanes.
 
-```swift
-let relayClient = RelayClient(endpoint: endpoint, authToken: relayPassword)
-let relayPairing = try await RelayPairingPreflight.check(
-    client: relayClient,
-    requirement: .rendezvous
-)
+## Retired Direct v4 history
 
-let directPairing = try await RelayPairingPreflight.check(
-    client: relayClient,
-    requirement: .opaqueRouteOnly
-)
-
-let sameRelayPairing = try await RelayPairingPreflight.check(
-    client: relayClient,
-    requirement: .pairingLobby
-)
-```
-
-The functional check creates and removes a temporary opaque route. Rendezvous
-mode additionally registers and removes temporary one-use lanes. A successful
-health response alone is not considered pairing readiness.
-
-## Prepare one pairing participant
-
-```swift
-// Mint immediately before work that may suspend outside the client actor.
-let personaScope = await client.mintActivePersonaScopeToken()
-
-let pending = try await client.prepareContactParticipant(
-    relay: endpoint,
-    relationshipPseudonym: "night orchid"
-)
-let participant = try await client.activateContactParticipant(pending)
-```
-
-Preparation generates a fresh `LocalPairwiseIdentityV2`, singular
-`RelationshipEndpointBindingV4`, signed prekey, `RelationshipEndpointHandle`,
-and `LocalOpaqueReceiveRouteV2`. Activation registers the route before it can be
-advertised.
-
-The relationship pseudonym is explicit. The API does not substitute the local
-persona label.
-
-## Create a one-use invitation
-
-```swift
-let now = Date()
-let offer = try await client.makeContactPairingInvitation(
-    createdAt: now,
-    expiresAt: now.addingTimeInterval(600)
-)
-let shareable = try offer.invitation.encoded()
-```
-
-`ContactPairingInvitationV2` contains rendezvous material only.
-Production integrations drive `ContactPairingOffererFlowV2` and
-`ContactPairingResponderFlowV2` independently. Each flow verifies redemption,
-holds only its own private state, and produces one local
-`PairwiseRelationshipV2` projection after mutual encrypted confirmation. The
-live Swift flows are intentionally non-`Codable`; an interrupted exchange is
-abandoned and restarted with fresh one-use material rather than exporting live
-session keys. The JavaScript browser state machine separately provides exact
-outbox persistence and restart resumption.
-
-When the local flow returns its relationship, insert it with the token minted
-before construction:
-
-```swift
-try await client.addRelationship(
-    relationship,
-    consent: .accepted,
-    personaScope: personaScope
-)
-```
-
-`LocalPersonaScopeToken` is non-`Codable`, process-local, and carries no
-protocol identity or authority. `addRelationship` rejects it after persona
-burn or client restart, preventing an old asynchronous pairing result from
-entering a replacement persona. The same rule applies to `addGroupRuntime` for
-externally constructed group state.
-
-### Relay and direct/offline carriers
-
-Relay Pairing moves the initial one-use invitation out of band, then transports
-the encrypted transcript through `nw.rendezvous-transport@2`. Direct / Offline
-Pairing instead transports each existing authenticated flow stage by QR,
-AirDrop, removable storage, or another direct path. It uses
-`DirectPairingTransferV2` stages in this order:
-
-1. `invitation`
-2. `response`
-3. `offer`
-4. `confirmation`
-5. `finalConfirmation`
-
-Each stage is bounded, strictly decoded, and prefixed with
-`noctweave-direct-pair-v2:`. The live offerer/responder flow remains in memory;
-an interrupted exchange is restarted rather than serializing session keys.
-
-Files and system shares should wrap either a relay invitation or one direct
-stage with `PasswordProtectedPairingPackageV1`, which applies
-PBKDF2-HMAC-SHA256 with a fresh salt and AES-256-GCM authentication:
-
-```swift
-let package = try PasswordProtectedPairingPackageV1.seal(
-    invitation: shareable,
-    password: separatelySharedPassword
-)
-
-let recovered = try PasswordProtectedPairingPackageV1.open(
-    package: package,
-    password: separatelySharedPassword
-)
-```
-
-In Relay Pairing both devices must reach the invitation's rendezvous relay
-before expiry. In Direct Pairing no relay stores the handshake frames, and the
-devices need not share a relay; each device must still reach its own relay to
-provision the relationship-scoped receive route advertised inside the encrypted
-introduction. The password must travel through a different channel from the
-protected package.
-
-The combined `ContactPairingHandshakeV2.establish` orchestration is internal to
-tests and conformance work; it is not a public integration API.
-
-## Send and synchronize
-
-```swift
-let prepared = try await client.prepareSend(
-    body: .text("hello"),
-    relationshipID: relationshipID
-)
-
-// Render local echo from the durable logical event immediately.
-render(prepared.event)
-
-let publication = try await client.publishPreparedSend(prepared)
-
-let batches = try await client.sync(
-    relationshipID: relationshipID,
-    maximumPackets: 128
-)
-```
-
-`prepareSend` performs no relay I/O. It atomically persists the
-`ConversationEvent`, advanced direct ratchet, immutable `DirectEnvelopeV4`,
-fixed ciphertext packets, local-persisted delivery state, and one bounded
-`ProtocolIntentV2` per destination route. The returned event ID and client
-transaction ID are the local-echo reconciliation keys.
-
-`Conversation.messages` is only a bounded local display projection. Appending a
-received projection increments the unread suffix of the received-projection
-subsequence; appending a sent projection does not. Trimming decrements the count
-only when an unread received projection leaves the retained window.
-`Conversation.markAllRead()` clears that local count and does not emit a read
-receipt. A reset `Conversation` is retired and must be replaced by a fresh
-ML-KEM-bootstrap session; it is never healed in place.
-
-`publishPreparedSend` verifies the supplied envelope against that durable
-outbox and publishes the saved packets without re-encrypting. While the bounded
-event/outbox record is retained, call
-`publishPreparedEvent(eventID:relationshipID:)` after a restart; it resumes from
-persisted state and does not require the in-memory `HeadlessPreparedSend` value. The
-`sendText` and `sendAttachment` methods remain prepare-and-publish convenience
-wrappers.
-
-Publication results have deliberately narrow meanings:
-
-- `acceptedDeliveryCount`: destination routes accepted during this call;
-- `pendingDeliveryCount`: retained nonterminal route intents;
-- `failedDeliveryCount`: retained permanent failures;
-- `nextRetryNotBefore`: earliest durable retry deadline, when one exists.
-
-Transient failures retain the exact packet bundle and use bounded exponential
-backoff through `retryPendingDeliveries`. Permanent failures also retain their
-authenticated bytes until `discardFailedDelivery` is called explicitly. For
-one destination route and direct session, publication is counter-ordered: a
-later ciphertext waits for every earlier counter to be accepted or explicitly
-discarded. Discarding the only viable copy resets that direct session and marks
-dependent later artifacts failed rather than skipping a ratchet position.
-
-Sync independently verifies, decrypts, and stores inbound events before
-committing each `OpaqueRouteCursorV2`. Partial packet reassembly is part of the
-durable route state: a page containing only verified fragments may advance once
-the partial bundle and next cursor are saved atomically, and completion can
-continue after another page or process restart.
-
-Receive failures have three behaviors:
-
-- route-chain, cursor, retention-gap, or persisted-state corruption is
-  route-fatal and leaves the disputed page unadvanced;
-- deterministic peer-controlled malformed, invalid, conflicting, or known-
-  control input is recorded in bounded plaintext-free quarantine and advances;
-- storage, local-state, network, or PQ-runtime unavailability is retryable and
-  leaves the page unadvanced.
-
-At the bounded reassembly budget, the oldest incomplete bundle is
-deterministically retired and tombstoned, and a reassembly-pressure quarantine
-record is persisted. The abandoned logical message is not reported
-`peerStored` and is not silently reconstructed.
-
-Relay cursor commit and generated receipts/probes/route-set updates are
-best-effort after the local state commit. Their failure does not erase the
-successful local result. Routes are independent availability paths: one failed
-route does not starve a healthy later route in the same `sync` call; an error is
-thrown only when no route succeeds.
-
-Freshness and local chronology use receiver-observed time. Peer timestamps are
-authenticated display/audit metadata, not a sole clock for expiry or protocol
-state. Live processing uses throwing PQ verification so local algorithm/runtime
-unavailability remains retryable instead of being mistaken for invalid peer
-material.
-
-Use `sendRelationshipControl` for authenticated relationship controls.
-
-## Selective continuity
-
-Continuity is disabled by default and configured locally per relationship:
-
-```swift
-try await client.setContinuityPolicy(
-    .sendOnly,
-    relationshipID: relationshipID
-)
-
-try await client.sendContinuityOffer(
-    relationshipID: relationshipID,
-    invitation: successorInvitation
-)
-```
-
-Receiving applications use `.receiveOnly` or `.bidirectional` and retrieve an
-accepted invitation through `continuityInvitation`. No persona-wide continuity
-record exists.
+Use `HeadlessMessagingClient.relationship(_:)` or `snapshot()` to read local
+history. Retired records retain their original conversation, delivery, and
+attachment metadata. Pairing, sends, synchronization, individual route
+maintenance, and attachment transfers through the retired Headless APIs return
+`HeadlessMessagingClientError.legacyDirectProfileRetired`. Use a fresh Direct
+v5 enrollment for any new conversation, including with the same peer.
 
 ## Burn
 
@@ -409,11 +356,9 @@ older asynchronous relationship or group construction later completes.
 `EncodedContent` uses a namespaced `ContentTypeId`, bounded parameters and
 payload, optional fallback text, and visible/silent disposition.
 
-`WirePayloadV2` carries either an application event or an independently
-authenticated `AuthenticatedRelationshipControlV2`. Known controls are session
-reset, resend request, route-set update, targeted route probe, endpoint-prekey
-update, and selective continuity. Unknown controls are quarantined and never
-executed.
+Archived `WirePayloadV2` records contain application events or authenticated
+relationship controls. Group application content types use the exact capability
+intersection of the current signed group credentials.
 
 `ProtocolCapabilityManifest` and `ContentTypeCapabilityV2` negotiate exact
 module, cipher, content-type-major-version, and bound intersections. Use the
@@ -422,203 +367,63 @@ rejected before ratchet mutation.
 
 ## Experimental one-to-one calls
 
-Call signaling is a silent application event. Enable it only after the product
-has wired a media transport and endpoint permission lifecycle:
+Advertise Call v2 after wiring media capture and playback, endpoint permissions,
+and a transport. Both peers must support the experimental call capability on
+their authenticated Direct v5 relationship.
 
 ```swift
-let advertised = ProtocolCapabilityManifest().enablingCallV1()
-guard advertised.supportsCallV1, peerManifest.supportsCallV1 else {
-    throw CallProtocolV1Error.invalidTransition
+let advertised = ProtocolCapabilityManifest().enablingCallV2()
+guard advertised.supportsCallV2, peerManifest.supportsCallV2 else {
+    throw CallProtocolV2Error.invalidTransition
 }
 ```
 
-Create an initiator offer with a fresh call-only ML-KEM key. Store the pending
-value only through encrypted application state:
+The caller creates a fresh ML-KEM-1024 offer. In this example the caller
+holds the Direct v5 initiator role. Either Direct v5 role can place a call.
 
 ```swift
-var pending = try PendingCallOfferV1.create(
-    tracks: [
-        CallTrackOfferV1(
-            trackID: 1,
-            mediaKind: .audio,
-            codecs: [.opus]
-        )
-    ],
+let initiatorRole = DirectV5Bootstrap.Role.initiator
+var pending = try PendingCallOfferV2.create(
+    relationshipBinding: directState.callRelationshipBinding(initiatorRole: initiatorRole),
+    tracks: [CallTrackOfferV2(trackID: 1, mediaKind: .audio, codecs: [.opus])],
     candidates: [transportCandidate]
 )
-let content = try EncodedContent.callSignal(pending.offerSignal)
+let sentOffer = try directState.sealCallSignal(pending.offerSignal, initiatorRole: initiatorRole)
 ```
 
-The responder selects offered parameters and performs ML-KEM encapsulation:
+Persist pending offer state in the encrypted application store. Commit
+`sentOffer.state` and `sentOffer.wire` together before sending the wire. The
+peer opens the frame on its own Direct v5 state and returns an answer.
 
 ```swift
-let accepted = try CallResponderHandshakeV1.answer(
-    offerSignal,
-    tracks: [CallTrackSelectionV1(trackID: 1, codecIdentifier: "opus")],
-    selectedCandidateID: candidateID
+let openedOffer = try peerDirectState.openCallSignal(offerWire, initiatorRole: initiatorRole)
+let accepted = try CallResponderHandshakeV2.answer(
+    openedOffer.signal,
+    tracks: [CallTrackSelectionV2(trackID: 1, codecIdentifier: "opus")],
+    selectedCandidateID: chosenCandidateID
 )
-let responderRoot = accepted.keyMaterial
+let sentAnswer = try openedOffer.state.sealCallSignal(accepted.answerSignal, initiatorRole: initiatorRole)
 ```
 
-After receiving the answer, the initiator decapsulates it exactly once (an
-exact replay is idempotent; a competing answer is a fork):
+After the caller receives the answer, commit the returned state with inbound
+replay evidence before establishing the media sender.
 
 ```swift
-let initiatorRoot = try pending.accept(accepted.answerSignal)
-var sender = try CallMediaSenderV1(material: initiatorRoot, role: .initiator)
-var receiver = try CallMediaReceiverV1(
-    material: responderRoot,
-    remoteRole: .responder
-)
+let openedAnswer = try sentOffer.state.openCallSignal(answerWire, initiatorRole: initiatorRole)
+let initiatorRoot = try pending.accept(openedAnswer.signal)
+var sender = try CallMediaSenderV2(material: initiatorRoot, role: .initiator)
 ```
 
-`CallMediaCipherV1` accepts already encoded codec bytes, not raw camera or
-microphone objects. Its sealed output has a fixed permitted size and can be
-carried unchanged by a WebRTC, datagram, or WebSocket adapter. Do not serialize
-active sender/receiver counter state for later resumption: after losing it,
-terminate the call and create a fresh offer.
+The responder uses `accepted.keyMaterial` with `CallMediaReceiverV2` to open
+frames from the initiator. The media API takes encoded codec bytes and emits
+fixed-size authenticated ciphertext for WebRTC, datagram, or WebSocket
+adapters. End the call and create a fresh offer after losing active counters.
 
-NoctweaveJS exports the matching `createPendingCallOfferV1`,
-`answerCallOfferV1`, `acceptCallAnswerV1`, `CallMediaSenderV1`, and
-`CallMediaReceiverV1` APIs. Its cryptographic object must expose ML-KEM-768 and
-WebCrypto primitives; plain `WebCryptoPrimitives` intentionally fails call
-setup because WebCrypto does not provide ML-KEM.
+The JavaScript SDK exposes matching call operations and uses the checked-in
+WASM adapter's `ML-KEM-1024/ML-DSA-87` profile with WebCrypto.
 
-See [`call_protocol_v1.md`](call_protocol_v1.md) for the exact state machine,
-KDF, binary frame layout, and metadata limits.
-
-## Relationship-local safety and policy
-
-```swift
-let number = try RelationshipSafetyNumberV2.make(
-    localAuthoritySigningPublicKey: localKey,
-    peerAuthoritySigningPublicKey: peerKey
-)
-
-try await client.setRelationshipLocalPolicy(
-    RelationshipLocalPolicyV2(
-        consent: .accepted,
-        mutedUntil: nil,
-        deliveryReceiptsEnabled: true,
-        readReceiptsEnabled: false
-    ),
-    relationshipID: relationshipID
-)
-```
-
-The safety number is symmetric and valid only for one relationship. Local
-policy carries pending-request/accepted/blocked consent, mute, and receipt
-preferences without emitting protocol metadata. `blockRelationship` commits
-the local block before best-effort route teardown.
-
-## Route rollover
-
-`prepareRouteRollover` creates fresh capability material and durably journals
-the exact route-create request before network I/O. `beginRouteRollover` is the
-convenience continuation for that returned value. The restart-safe entry points
-are `resumeRouteRollover(routeID:relationshipID:)` and
-`resumePendingRouteRollovers(relationshipID:)`.
-
-Resume retries the same route-create idempotency material, activates the new
-local receive route, and advertises it as `testing` through the old working
-route. `HeadlessRouteRolloverResult.state` reports the durable intent stage;
-`routeSetPublication` reports the per-route control publication when one was
-attempted. The peer's targeted probe promotes the new route and marks the old
-route draining for bounded overlap. Applications should run the maintenance
-entry point on startup, foreground activation, and a bounded periodic timer:
-
-```swift
-let reports = try await client.maintainAllRelationships()
-for report in reports where report.requiresFollowUp {
-    presentRouteRecovery(for: report.relationshipID)
-}
-```
-
-`maintainRelationship` resumes the exact unfinished rollover, rotates only the
-relationship endpoint's expiring signed prekey, starts a fresh replacement
-opaque route thirty minutes before its six-hour lease expires, and finalizes
-elapsed drain windows. It does not renew a stable route, authorize a device, or
-create persona-wide routing state. `routeExpired`, `noLocalRoute`, and
-`rolloverFailed` require explicit product recovery rather than invented global
-identity. A terminal failed rollover retains its recovery artifact until
-`discardFailedRouteRollover` explicitly removes or revokes it.
-
-## Encrypted attachment publication
-
-For normal direct messaging, prefer the atomic sanitized-byte entry point:
-
-```swift
-let result = try await client.sendAttachment(
-    bytes: sanitizedBytes,
-    canonicalMIME: "image/jpeg",
-    relay: endpoint,
-    relationshipID: relationshipID
-)
-```
-
-It persists the local descriptor event, one direct-ratchet advance, exact route
-ciphertext, and all encrypted chunk-upload journals as one state replacement
-before network I/O. It omits the source filename and rejects a relay unless the
-peer has a usable advertised route on that same relay. Upload retries therefore
-cannot create a second event, consume another message key, or strand a
-descriptor that points to an undiscoverable blob location.
-
-Low-level integrations that already own an equivalent transaction may keep
-blob upload and descriptor publication separate. First encrypt each chunk end
-to end, then journal and publish the already encrypted request:
-
-```swift
-let request = UploadAttachmentRequest(
-    attachmentId: attachmentID,
-    chunkIndex: chunkIndex,
-    payload: encryptedPayload,
-    ttlSeconds: 3_600,
-    idempotencyKey: idempotencyKey // exactly 32 random bytes
-)
-
-let pending = try await client.prepareAttachmentUpload(
-    request,
-    relay: endpoint,
-    relationshipID: relationshipID
-)
-let result = try await client.publishAttachmentUpload(
-    uploadID: pending.id,
-    relationshipID: relationshipID
-)
-```
-
-`prepareAttachmentUpload` persists only ciphertext, relay coordinates, and the
-exact bounded request; plaintext and attachment encryption keys remain
-outside the journal. It performs no relay I/O. `HeadlessBlobUploadResult`
-returns the durable intent `state` and sets `accepted` only after the correlated
-relay response is committed locally. Use `retryPendingAttachmentUploads` after
-restart or a transient failure. A permanent failure remains available for
-inspection until `discardFailedAttachmentUpload` is called.
-
-The 32-byte upload idempotency key is mandatory. While a relay retains an
-`(attachmentId, chunkIndex)` coordinate, an exact retry with the same key and
-canonical body returns the original chunk without extending TTL or rewriting
-blob storage. A different key, payload, or requested TTL is a non-retryable
-conflict; replacement content requires a fresh attachment ID. Only after all
-required chunks are available should the application send the corresponding
-`AttachmentDescriptor` with `sendAttachment`.
-
-The built-in relay stores also bound the aggregate attachment index to 65,536
-chunk records and 256 MiB of inline encrypted chunk bytes. Storage pressure
-can therefore reject a new chunk before the per-ID limits are reached; handle
-the relay capacity error as a failed upload without discarding the local intent.
-External blob offload still consumes an index record per chunk.
-
-Receive integrations use `prepareAttachmentDownload`,
-`fetchAttachmentDownload`, and `retryPendingAttachmentDownloads`. The exact
-relay, descriptor, next index, and accepted ciphertext chunks are encrypted and
-saved after every fetch. Completed plaintext is returned to the caller for
-bounded use and is not retained in Core state.
-
-Read `attachmentDefaultTTLSeconds` and `attachmentMaxTTLSeconds` from relay
-info rather than assuming the default example above. Both values are bounded
-to at least 60 seconds and at most the absolute 2,592,000-second (30-day) store
-ceiling; an operator may advertise a lower maximum.
+See the [Call v2 protocol specification](call_protocol_v2.md) for the state
+machine, key schedule, binary frame layout, and metadata limits.
 
 ## Opaque-route primitives
 
@@ -659,10 +464,14 @@ guard response.isResponse(to: request) else { throw IntegrationError() }
 ## Experimental groups
 
 `NoctweavePQGroupExperimentalProviderV2` implements the
-`nw.pq-group.experimental-2` profile behind the group runtime. Group
-members use `GroupScopedMemberHandleV2` and one active credential. Signed group
-state defines roles, policy, epochs, commits, welcomes, deletion, credential
-replacement, and fork quarantine.
+`nw.pq-group.experimental-3` profile behind the active Swift group runtime.
+Group members use `GroupScopedMemberHandleV2` and one active group-scoped
+ML-DSA-87 signing and ML-KEM-1024 agreement credential. Signed group state
+defines roles, policy, epochs, commits, welcomes, deletion, credential
+replacement, and fork quarantine. Use `GroupProtocolSelectionV2.currentExperimental`
+for fresh groups and admissions. Pass a 48-byte invitation binding digest to
+`HeadlessMessagingClient.prepareGroupAdmission`. The live runtime requires v3
+from creation through admission, persistence, delivery, and reopening.
 
 The runtime exposes `prepareApplicationEvent`, `markApplicationPublished`, and
 `processApplicationEnvelope` over durable
@@ -689,11 +498,9 @@ durable write. The locally observed frontier is available through
 `verificationFrontier(epoch:credential:)`; `currentVerificationFrontiers()`
 includes exact zero-counter heads for new active credentials.
 
-Format-5 records load with empty receipt, frontier, binding, and protected-event
-sets. Their existing epoch is marked unverified; no proof is fabricated for its
-earlier events. A fresh epoch can establish tracked frontiers. Both versions
-re-encode as format 6. The group envelope and application-event wire formats
-do not change.
+Archive readers accept exact v2 records and signed artifacts. Format-5 archive
+records load with empty receipt, frontier, binding, and protected-event sets.
+Start a fresh v3 group to resume communication with the same participants.
 
 After an application has independently verified a checkpoint and its local
 fanout has completed, it may call

@@ -168,7 +168,7 @@ The checked-in deterministic one-use pairing vector is:
 
 The experimental one-to-one call vector is:
 
-- `test_vectors/call_v1.json`
+- `test_vectors/call_v2.json`
 
 Swift and JavaScript reconstruct the same canonical offer/answer from its
 bounded repeated-byte inputs and assert the offer digest, transcript digest,

@@ -43,7 +43,7 @@ private func requireExactGroupRouteAnnouncementKeys<Key: CodingKey & CaseIterabl
 /// It is sealed independently to each peer route and signed only by the
 /// announcing group credential. It creates no cross-group continuity.
 public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiable {
-    public static let version = 2
+    public static let version = 3
 
     public let version: Int
     public let id: UUID
@@ -64,7 +64,7 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
     }
 
     private init(
-        version: Int = Self.version,
+        version: Int,
         id: UUID,
         groupID: UUID,
         stateEpoch: UInt64,
@@ -88,7 +88,10 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
         localCredential: LocalGroupCredentialV2,
         announcedAt: Date = Date()
     ) throws -> Self {
-        guard let leaf = state.activeCredentials.first(where: {
+        guard let parameters = state.parameters,
+              localCredential.signingKey.selection == parameters.selection,
+              routeSet.selection == parameters.selection,
+              let leaf = state.activeCredentials.first(where: {
             $0.credentialHandle == localCredential.credentialHandle
         }),
               leaf.memberHandle == localCredential.memberHandle,
@@ -106,6 +109,7 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
             throw GroupRouteSetAnnouncementV2Error.invalidAnnouncement
         }
         var result = Self(
+            version: parameters.version,
             id: id,
             groupID: state.groupId,
             stateEpoch: state.epoch,
@@ -114,6 +118,7 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
             signature: Data()
         )
         result = Self(
+            version: parameters.version,
             id: id,
             groupID: state.groupId,
             stateEpoch: state.epoch,
@@ -166,15 +171,15 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
     }
 
     public var isStructurallyValid: Bool {
-        version == Self.version
-            && stateEpoch > 0
+        guard let parameters = GroupExperimentalParameters(version: version) else { return false }
+        return stateEpoch > 0
             && routeSet.isStructurallyValid
+            && routeSet.version == version
             && routeSet.groupID == groupID
             && announcedAt.timeIntervalSince1970.isFinite
             && routeSet.issuedAt <= announcedAt
             && announcedAt < routeSet.expiresAt
-            && !signature.isEmpty
-            && signature.count <= 8 * 1_024
+            && signature.count == parameters.signatureBytes
     }
 
     public func verified(
@@ -182,6 +187,7 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
         observedAt: Date
     ) throws -> Self {
         guard isStructurallyValid,
+              routeSet.selection == state.selection,
               state.groupId == groupID,
               stateEpoch <= state.epoch,
               observedAt.timeIntervalSince1970.isFinite,
@@ -205,7 +211,8 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
         ownerSigningPublicKey: Data,
         observedAt: Date
     ) throws -> Self {
-        guard isStructurallyValid,
+        guard let parameters = GroupExperimentalParameters(version: version),
+              isStructurallyValid,
               observedAt.timeIntervalSince1970.isFinite,
               announcedAt <= observedAt.addingTimeInterval(
                   NoctweaveSignedGroupV2.maximumClockSkewSeconds
@@ -216,7 +223,7 @@ public struct SignedGroupRouteSetAnnouncementV2: Codable, Equatable, Identifiabl
               ) else {
             throw GroupRouteSetAnnouncementV2Error.invalidAnnouncement
         }
-        guard try SigningKeyPair.verifyThrowing(
+        guard try parameters.signatureAlgorithm.verify(
             signature: signature,
             data: signableData(),
             publicKeyData: ownerSigningPublicKey
@@ -492,6 +499,7 @@ public struct GroupPeerRouteSetCacheV2: Codable, Equatable {
             guard let entry = entries.first(where: { $0.id == credential.credentialHandle }),
                   entry.announcement.routeSet.ownerAdmissionDigest
                     == credential.admissionDigest,
+                  try entry.announcement.routeSet.verifyThrowing(ownerSigningPublicKey: credential.signingPublicKey),
                   !entry.announcement.routeSet.usableRoutes(at: date).isEmpty else {
                 throw GroupRouteSetAnnouncementV2Error.routeSetMissing
             }
@@ -552,7 +560,8 @@ extension NoctweavePQGroupRuntimeV2 {
         at date: Date = Date()
     ) throws -> [SignedGroupOpaqueRouteSetV2] {
         let target = targetState ?? record.signedState
-        guard target.groupId == record.groupId else {
+        guard target.groupId == record.groupId,
+              target.selection == record.signedState.selection else {
             throw GroupRouteSetAnnouncementV2Error.invalidAnnouncement
         }
         return try routeSetsForTransport(
@@ -570,6 +579,7 @@ extension NoctweavePQGroupRuntimeV2 {
         additionalRouteSets: [SignedGroupOpaqueRouteSetV2] = [],
         at date: Date = Date()
     ) throws -> [SignedGroupOpaqueRouteSetV2] {
+        let selection = record.signedState.selection
         guard date.timeIntervalSince1970.isFinite,
               credentials.count <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials,
               credentials.allSatisfy({ $0.isStructurallyValid }),
@@ -590,6 +600,7 @@ extension NoctweavePQGroupRuntimeV2 {
                       $0.credentialHandle == routeSet.ownerCredentialHandle
                   }),
                   routeSet.groupID == record.groupId,
+                  routeSet.selection == selection,
                   routeSet.ownerAdmissionDigest == credential.admissionDigest,
                   try routeSet.verifyThrowing(
                       ownerSigningPublicKey: credential.signingPublicKey
@@ -603,6 +614,7 @@ extension NoctweavePQGroupRuntimeV2 {
             $0.credentialHandle.rawValue < $1.credentialHandle.rawValue
         }.map { credential in
             guard let routeSet = selected[credential.credentialHandle],
+                  routeSet.selection == selection,
                   routeSet.ownerAdmissionDigest == credential.admissionDigest,
                   try routeSet.verifyThrowing(
                       ownerSigningPublicKey: credential.signingPublicKey

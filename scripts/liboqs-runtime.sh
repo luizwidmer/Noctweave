@@ -31,13 +31,23 @@ case "$(uname -s)" in
     ;;
 esac
 
-_noctweave_liboqs_runtime=""
-for candidate in "${_noctweave_liboqs_candidates[@]}"; do
-  if [[ -f "$candidate" ]]; then
-    _noctweave_liboqs_runtime="$candidate"
-    break
+_noctweave_liboqs_runtime="${NOCTWEAVE_LIBOQS_RUNTIME:-}"
+if [[ -n "$_noctweave_liboqs_runtime" ]]; then
+  if [[ "$_noctweave_liboqs_runtime" != /* || ! -f "$_noctweave_liboqs_runtime" ]]; then
+    echo "NOCTWEAVE_LIBOQS_RUNTIME must name an existing absolute library path." >&2
+    if [[ "$_noctweave_liboqs_sourced" == "1" ]]; then
+      return 1
+    fi
+    exit 1
   fi
-done
+else
+  for candidate in "${_noctweave_liboqs_candidates[@]}"; do
+    if [[ -f "$candidate" ]]; then
+      _noctweave_liboqs_runtime="$candidate"
+      break
+    fi
+  done
+fi
 
 if [[ -z "$_noctweave_liboqs_runtime" ]]; then
   echo "liboqs runtime not found. Install liboqs first, for example: brew install liboqs" >&2

@@ -1,6 +1,26 @@
-# Caddy go-jose/v3 security backports
+# Caddy source patches
 
-Caddy 2.11.7's TLS module transitively imports
+## Strict post-quantum TLS listener
+
+`Caddyfile.cnsa2` uses the `noctweave_cnsa2` policy from the pinned Caddy
+2.11.9 and Go 1.27.4 build. The Caddy patch fixes the protocol version to
+TLS 1.3, disables session tickets and TLS-ALPN certificate issuance, and
+rejects configuration that overrides the strict settings. The Go patch
+selects AES-256-GCM/SHA-384 and standalone ML-KEM-1024 in the authenticated
+handshake. It requires ML-DSA-87 for `CertificateVerify` and each presented
+certificate signature. Clients still validate the issuer and hostname against
+their own trust policy.
+
+The Docker build applies the two patches with zero fuzz to the pinned Go
+toolchain and a checksum-verified copy of the Caddy source. The release gate
+checks the version and local replacement in the final binary and scans the
+exact upstream version separately. It checks both patch digests and probes
+both listeners in the built image. Review both patches against upstream on
+each Go or Caddy update.
+
+## go-jose/v3 security backports
+
+Caddy 2.11.9's TLS module transitively imports
 `github.com/go-jose/go-jose/v3@v3.0.5` through Smallstep. That v3 release is
 affected by three advisories, and the v3 line has no upstream patched release:
 
@@ -15,7 +35,7 @@ regressions, and uses that copy as the v3 module
 replacement when compiling the Caddy binary. The upstream module's Apache-2.0
 license and the embedded JSON scanner's BSD notice stay with the build copy.
 No source is served or installed in the final image. The same Docker build pins
-`github.com/go-chi/chi/v5@v5.4.0` for
+`github.com/go-chi/chi/v5@v5.5.0` for
 [CVE-2026-114437](https://github.com/advisories/GHSA-j6qf-3m9c-vwj3).
 
 The v3 parsing APIs do not accept caller-provided algorithm allow lists, so the

@@ -70,10 +70,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         let beforeIntentIDs = beforeDeliveries.map(\.intentID)
         let beforePacketIDs = beforeDeliveries.flatMap { $0.packets.map(\.packetID) }
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: harness.store,
-            displayName: "ignored on reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: harness.store)
         let after = try await reopened.relationship(harness.relationshipID)
         let afterDeliveries = after.pendingDeliveries.filter {
             $0.logicalEventID == eventID
@@ -561,10 +558,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         XCTAssertEqual(current.directSessions[0].sendChain.counter, 2)
         XCTAssertTrue(current.isStructurallyValid)
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: harness.store,
-            displayName: "ignored on reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: harness.store)
         let restored = try await reopened.relationship(harness.relationshipID)
         XCTAssertEqual(restored.events, current.events)
         XCTAssertEqual(restored.pendingDeliveries, current.pendingDeliveries)
@@ -614,10 +608,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         XCTAssertEqual(firstRelationship.directSessions.count, 1)
         XCTAssertEqual(persistedSecond.directSessions.count, 1)
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: harness.store,
-            displayName: "ignored on reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: harness.store)
         let reopenedFirst = try await reopened.relationship(harness.relationshipID)
         let reopenedSecond = try await reopened.relationship(secondRelationship.id)
         XCTAssertEqual(reopenedFirst, firstRelationship)
@@ -945,7 +936,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         }
         try await harness.store.save(failedState, replacing: priorState)
         let resumed = try HeadlessMessagingClient(
-            stateStore: harness.store,
+            legacyDirectFixtureStateStore: harness.store,
             initialState: failedState
         )
 
@@ -1051,7 +1042,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         try state.updateActivePersona { try $0.upsert(relationship: relationship) }
         try await discardHarness.store.save(state, replacing: priorState)
         let resumed = try HeadlessMessagingClient(
-            stateStore: discardHarness.store,
+            legacyDirectFixtureStateStore: discardHarness.store,
             initialState: state
         )
         try await resumed.discardFailedDelivery(
@@ -1150,10 +1141,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         )
         XCTAssertEqual(afterFirstDuplicate, beforeDuplicate)
 
-        let reopened = try await HeadlessMessagingClient.open(
-            stateStore: harness.store,
-            displayName: "ignored on reopen"
-        )
+        let reopened = try await HeadlessMessagingClient.openLegacyDirectFixture(stateStore: harness.store)
         await assertDuplicatePrepareRejected(
             by: reopened,
             relationshipID: harness.relationshipID,
@@ -1319,7 +1307,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         }
         try await harness.store.save(failedState, replacing: priorState)
         let resumed = try HeadlessMessagingClient(
-            stateStore: harness.store,
+            legacyDirectFixtureStateStore: harness.store,
             initialState: failedState
         )
         try await resumed.discardFailedDelivery(
@@ -1394,7 +1382,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
         }
         try await harness.store.save(failedState, replacing: priorState)
         let resumed = try HeadlessMessagingClient(
-            stateStore: harness.store,
+            legacyDirectFixtureStateStore: harness.store,
             initialState: failedState
         )
 
@@ -1761,7 +1749,7 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
             directory: directory,
             store: store,
             client: try HeadlessMessagingClient(
-                stateStore: store,
+                legacyDirectFixtureStateStore: store,
                 initialState: state
             ),
             relationshipID: relationship.id
@@ -1817,8 +1805,8 @@ final class HeadlessMessagingDurabilityTests: XCTestCase {
     private func makeGroupRuntimeRecord(at date: Date) throws -> GroupRuntimeRecord {
         let groupID = UUID()
         let memberHandle = GroupScopedMemberHandleV2.generate()
-        let signingKey = try SigningKeyPair.generate()
-        let agreementKey = try AgreementKeyPair.generate()
+        let signingKey = try GroupSigningKeyPairV2.generate()
+        let agreementKey = try GroupAgreementKeyPairV2.generate()
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupID,
             memberHandle: memberHandle,

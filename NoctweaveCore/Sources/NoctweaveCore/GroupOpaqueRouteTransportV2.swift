@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 public enum GroupOpaqueRouteTransportV2Error: Error, Equatable {
@@ -49,7 +48,7 @@ private func requireExactGroupOpaqueTransportKeys<Key: CodingKey & CaseIterable>
 /// Group-credential-signed routes. This is group-scoped authority: it contains
 /// no persona, account, identity, inbox, device, or installation identifier.
 public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
-    public static let version = 2
+    public static let version = 3
 
     public let version: Int
     public let groupID: UUID
@@ -76,7 +75,7 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
     }
 
     private init(
-        version: Int = Self.version,
+        version: Int,
         groupID: UUID,
         ownerCredentialHandle: GroupScopedCredentialHandleV2,
         ownerAdmissionDigest: Data,
@@ -154,7 +153,7 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         routes: [OpaqueSendRouteV2],
         issuedAt: Date,
         expiresAt: Date,
-        signingKey: SigningKeyPair
+        signingKey: GroupSigningKeyPairV2
     ) throws -> SignedGroupOpaqueRouteSetV2 {
         try signed(
             groupID: groupID,
@@ -173,9 +172,10 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         routes: [OpaqueSendRouteV2],
         issuedAt: Date,
         expiresAt: Date,
-        signingKey: SigningKeyPair
+        signingKey: GroupSigningKeyPairV2
     ) throws -> SignedGroupOpaqueRouteSetV2 {
         guard revision < UInt64.max,
+              selection == signingKey.selection,
               let digest,
               try verifyThrowing(ownerSigningPublicKey: signingKey.publicKeyData),
               issuedAt >= self.issuedAt else {
@@ -196,10 +196,10 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
 
     public var isStructurallyValidThrowing: Bool {
         get throws {
-            guard version == Self.version,
+            guard let parameters = GroupExperimentalParameters(version: version),
                   ownerCredentialHandle.isStructurallyValid,
-                  ownerAdmissionDigest.count == SHA256.byteCount,
-                  previousDigest.map({ $0.count == SHA256.byteCount }) ?? true,
+                  ownerAdmissionDigest.count == parameters.digestBytes,
+                  previousDigest.map({ $0.count == parameters.digestBytes }) ?? true,
                   (revision == 0) == (previousDigest == nil),
                   !routes.isEmpty,
                   routes.count <= NoctweaveArchitectureV2.maximumRoutes,
@@ -210,8 +210,7 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
                   expiresAt.timeIntervalSince1970.isFinite,
                   issuedAt < expiresAt,
                   routes.allSatisfy({ $0.validFrom <= issuedAt && expiresAt <= $0.expiresAt }),
-                  !signature.isEmpty,
-                  signature.count <= 8 * 1_024 else {
+                  signature.count == parameters.signatureBytes else {
                 return false
             }
             for route in routes where try !route.isStructurallyValidThrowing {
@@ -225,9 +224,14 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         (try? isStructurallyValidThrowing) == true
     }
 
+    var selection: GroupProtocolSelectionV2? {
+        GroupExperimentalParameters(version: version)?.selection
+    }
+
     public func verifyThrowing(ownerSigningPublicKey: Data) throws -> Bool {
-        guard try isStructurallyValidThrowing else { return false }
-        return try SigningKeyPair.verifyThrowing(
+        guard let parameters = GroupExperimentalParameters(version: version),
+              try isStructurallyValidThrowing else { return false }
+        return try parameters.signatureAlgorithm.verify(
             signature: signature,
             data: signaturePayloadData(),
             publicKeyData: ownerSigningPublicKey
@@ -253,6 +257,7 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         ownerSigningPublicKey: Data
     ) throws -> Bool {
         guard previous.revision < UInt64.max,
+              version == previous.version,
               groupID == previous.groupID,
               ownerCredentialHandle == previous.ownerCredentialHandle,
               ownerAdmissionDigest == previous.ownerAdmissionDigest,
@@ -279,11 +284,12 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
     }
 
     public var digest: Data? {
-        guard isStructurallyValid,
+        guard let parameters = GroupExperimentalParameters(version: version),
+              isStructurallyValid,
               let encoded = try? NoctweaveCoder.encode(self, sortedKeys: true) else {
             return nil
         }
-        return Data(SHA256.hash(data: encoded))
+        return parameters.digest(encoded)
     }
 
     private static func signed(
@@ -295,11 +301,14 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         routes: [OpaqueSendRouteV2],
         issuedAt: Date,
         expiresAt: Date,
-        signingKey: SigningKeyPair
+        signingKey: GroupSigningKeyPairV2
     ) throws -> SignedGroupOpaqueRouteSetV2 {
+        guard let parameters = GroupExperimentalParameters(selection: signingKey.selection) else {
+            throw GroupOpaqueRouteTransportV2Error.invalidRouteSet
+        }
         let ordered = routes.sorted(by: routeOrdering)
         let unsigned = GroupOpaqueRouteSetSignaturePayloadV2(
-            version: Self.version,
+            version: parameters.version,
             groupID: groupID,
             ownerCredentialHandle: ownerCredentialHandle,
             ownerAdmissionDigest: ownerAdmissionDigest,
@@ -311,6 +320,7 @@ public struct SignedGroupOpaqueRouteSetV2: Codable, Equatable {
         )
         let signature = try signingKey.sign(NoctweaveCoder.encode(unsigned, sortedKeys: true))
         let result = SignedGroupOpaqueRouteSetV2(
+            version: parameters.version,
             groupID: groupID,
             ownerCredentialHandle: ownerCredentialHandle,
             ownerAdmissionDigest: ownerAdmissionDigest,
@@ -445,7 +455,6 @@ public struct GroupOpaqueRouteDestinationSnapshotV2: Codable, Equatable {
             guard credential.isStructurallyValid,
                   credential.credentialHandle == routeSet.ownerCredentialHandle,
                   credential.admissionDigest == routeSet.ownerAdmissionDigest,
-                  routeSetDigest.count == SHA256.byteCount,
                   routeSet.digest == routeSetDigest,
                   !selectedRoutes.isEmpty,
                   selectedRoutes == routeSet.usableRoutes(at: capturedAt),
@@ -1698,9 +1707,11 @@ extension NoctweavePQGroupRuntimeV2 {
         let routeSetsByHandle = Dictionary(uniqueKeysWithValues: routeSets.map {
             ($0.ownerCredentialHandle, $0)
         })
+        let selection = record.signedState.selection
         return try credentials.map { credential in
             guard let routeSet = routeSetsByHandle[credential.credentialHandle],
                   routeSet.groupID == record.groupId,
+                  routeSet.selection == selection,
                   routeSet.ownerAdmissionDigest == credential.admissionDigest else {
                 throw GroupOpaqueRouteTransportV2Error.invalidRouteSet
             }

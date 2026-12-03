@@ -16,9 +16,12 @@ enum OpenFederationDHTRecordError: Error, Equatable {
 }
 
 struct OpenFederationDHTRecord: Codable, Equatable {
-    static let version = 1
-    static let signatureAlgorithm = "ML-DSA-65"
-    static let namespacePrefix = "noctweave-open-v1"
+    static let version = 2
+    static let signatureAlgorithm = "ML-DSA-87"
+    static let signingAlgorithm = OQSSignatureVerifier.Algorithm.mlDSA87
+    static let signingPublicKeyBytes = signingAlgorithm.publicKeyBytes
+    static let signatureBytes = signingAlgorithm.signatureBytes
+    static let namespacePrefix = "noctweave-open-v2"
     static let maxLifetimeSeconds: TimeInterval = 600
     static let maxClockSkewSeconds: TimeInterval = 120
 
@@ -59,14 +62,14 @@ struct OpenFederationDHTRecord: Codable, Equatable {
 
     static func namespace(federationName: String?) -> String {
         let normalized = normalizedFederationName(federationName)
-        let digest = SHA256.hash(data: Data(normalized.utf8))
+        let digest = SHA384.hash(data: Data(normalized.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
         return "\(namespacePrefix):\(digest)"
     }
 
     static func relayIdentityDigest(publicKey: Data) -> String {
-        SHA256.hash(data: publicKey)
+        SHA384.hash(data: publicKey)
             .map { String(format: "%02x", $0) }
             .joined()
     }
@@ -99,7 +102,8 @@ struct OpenFederationDHTRecord: Codable, Equatable {
         let signature = try OQSSignatureVerifier.shared.signThrowing(
             data: try unsigned.signingPayloadData(),
             privateKey: privateKey,
-            publicKey: publicKey
+            publicKey: publicKey,
+            algorithm: Self.signingAlgorithm
         )
         return OpenFederationDHTRecord(
             namespace: unsigned.namespace,
@@ -123,9 +127,9 @@ struct OpenFederationDHTRecord: Codable, Equatable {
         }
         guard Self.isStructurallyValidEndpoint(endpoint),
               namespace.utf8.count <= 128,
-              relayIdentityDigest.utf8.count == 64,
-              relaySigningPublicKey.count == OQSSignatureVerifier.mlDSA65PublicKeyBytes,
-              signature.count == OQSSignatureVerifier.mlDSA65SignatureBytes,
+              relayIdentityDigest.utf8.count == 96,
+              relaySigningPublicKey.count == Self.signingPublicKeyBytes,
+              signature.count == Self.signatureBytes,
               issuedAt.timeIntervalSince1970.isFinite,
               expiresAt.timeIntervalSince1970.isFinite else {
             throw OpenFederationDHTRecordError.invalidStructure
@@ -145,7 +149,8 @@ struct OpenFederationDHTRecord: Codable, Equatable {
         guard expiresAt > now else {
             throw OpenFederationDHTRecordError.expired
         }
-        guard expiresAt.timeIntervalSince(issuedAt) <= Self.maxLifetimeSeconds else {
+        guard expiresAt > issuedAt,
+              expiresAt.timeIntervalSince(issuedAt) <= Self.maxLifetimeSeconds else {
             throw OpenFederationDHTRecordError.invalidLifetime
         }
         guard signatureAlgorithm == Self.signatureAlgorithm else {
@@ -154,7 +159,8 @@ struct OpenFederationDHTRecord: Codable, Equatable {
         guard try OQSSignatureVerifier.shared.verifyThrowing(
             signature: signature,
             data: try signingPayloadData(),
-            publicKey: relaySigningPublicKey
+            publicKey: relaySigningPublicKey,
+            algorithm: Self.signingAlgorithm
         ) else {
             throw OpenFederationDHTRecordError.invalidSignature
         }
@@ -180,7 +186,8 @@ struct OpenFederationDHTRecord: Codable, Equatable {
     }
 
     private func signingPayloadData() throws -> Data {
-        try RelayCanonicalJSON.encode(
+        var transcript = Data("Noctweave/OpenFederationDHTRecord/v2\u{0}".utf8)
+        transcript.append(try RelayCanonicalJSON.encode(
             SigningPayload(
                 version: version,
                 namespace: namespace,
@@ -192,7 +199,8 @@ struct OpenFederationDHTRecord: Codable, Equatable {
                 relaySigningPublicKey: relaySigningPublicKey,
                 signatureAlgorithm: signatureAlgorithm
             )
-        )
+        ))
+        return transcript
     }
 
     private static func normalizedFederationName(_ value: String?) -> String {

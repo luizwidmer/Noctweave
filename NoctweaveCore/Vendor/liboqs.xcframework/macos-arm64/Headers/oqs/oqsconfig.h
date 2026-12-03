@@ -16,7 +16,7 @@
  */
 /* #undef OQS_VERSION_PRE_RELEASE */
 
-#define OQS_COMPILE_BUILD_TARGET "arm64-Darwin-25.5.0"
+#define OQS_COMPILE_BUILD_TARGET "arm64-Darwin-27.2.0"
 /* #undef OQS_DIST_BUILD */
 /* #undef OQS_DIST_X86_64_BUILD */
 /* #undef OQS_DIST_X86_BUILD */
@@ -160,9 +160,9 @@
 #define OQS_ENABLE_KEM_ml_kem_768_aarch64 1
 /* #undef OQS_ENABLE_KEM_ml_kem_768_cuda */
 /* #undef OQS_ENABLE_KEM_ml_kem_768_icicle_cuda */
-/* #undef OQS_ENABLE_KEM_ml_kem_1024 */
+#define OQS_ENABLE_KEM_ml_kem_1024 1
 /* #undef OQS_ENABLE_KEM_ml_kem_1024_x86_64 */
-/* #undef OQS_ENABLE_KEM_ml_kem_1024_aarch64 */
+#define OQS_ENABLE_KEM_ml_kem_1024_aarch64 1
 /* #undef OQS_ENABLE_KEM_ml_kem_1024_cuda */
 /* #undef OQS_ENABLE_KEM_ml_kem_1024_icicle_cuda */
 
@@ -173,9 +173,9 @@
 #define OQS_ENABLE_SIG_ml_dsa_65 1
 /* #undef OQS_ENABLE_SIG_ml_dsa_65_x86_64 */
 #define OQS_ENABLE_SIG_ml_dsa_65_aarch64 1
-/* #undef OQS_ENABLE_SIG_ml_dsa_87 */
+#define OQS_ENABLE_SIG_ml_dsa_87 1
 /* #undef OQS_ENABLE_SIG_ml_dsa_87_x86_64 */
-/* #undef OQS_ENABLE_SIG_ml_dsa_87_aarch64 */
+#define OQS_ENABLE_SIG_ml_dsa_87_aarch64 1
 
 /* #undef OQS_ENABLE_SIG_FALCON */
 /* #undef OQS_ENABLE_SIG_falcon_512 */

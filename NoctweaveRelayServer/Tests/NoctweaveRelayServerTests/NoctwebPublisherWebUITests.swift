@@ -4,11 +4,14 @@ import XCTest
 @testable import NoctweaveRelayServer
 
 final class NoctwebPublisherWebUITests: XCTestCase {
-    private let key = Data((0..<32).map(UInt8.init))
+    private let key = Data(repeating: 0x11, count: NoctweaveNetHostingReceiptV2.publicKeyBytes)
+
+    private let relayKey = Data(repeating: 0x29, count: RelayIdentityV2.signingPublicKeyBytes)
 
     func testAutomaticNamespaceAndConfigAreStableAndBoundToHostKey() throws {
         let surface = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: nil
         )
         XCTAssertTrue(surface.relayNamespaceID.hasPrefix("sha256:"))
@@ -27,8 +30,10 @@ final class NoctwebPublisherWebUITests: XCTestCase {
             JSONSerialization.jsonObject(with: config.body) as? [String: Any]
         )
         XCTAssertEqual(object["relayNamespaceID"] as? String, surface.relayNamespaceID)
+        XCTAssertEqual(object["version"] as? Int, 3)
         XCTAssertEqual(object["relaySuffix"] as? String, surface.relaySuffix)
         XCTAssertEqual(object["hostSigningPublicKey"] as? String, key.base64EncodedString())
+        XCTAssertEqual(object["relaySigningPublicKey"] as? String, relayKey.base64EncodedString())
         XCTAssertEqual(object["maximumObjectBytes"] as? Int, 1_024 * 1_024)
         XCTAssertNil(String(data: config.body, encoding: .utf8)?.range(
             of: "password",
@@ -36,9 +41,26 @@ final class NoctwebPublisherWebUITests: XCTestCase {
         ))
     }
 
+    func testPublisherServesLocalPostQuantumVerifier() throws {
+        let surface = try NoctwebPublisherSurface(hostSigningPublicKey: key, relaySigningPublicKey: relayKey, operatorSuffix: nil)
+        let script = try XCTUnwrap(surface.response(
+            method: "GET", uri: "/noctweb/assets/noctweave_oqs.js"
+        ))
+        XCTAssertEqual(script.statusCode, 200)
+        XCTAssertEqual(script.contentType, "text/javascript; charset=utf-8")
+        let wasm = try XCTUnwrap(surface.response(
+            method: "GET", uri: "/noctweb/assets/noctweave_oqs.wasm"
+        ))
+        XCTAssertEqual(wasm.statusCode, 200)
+        XCTAssertEqual(wasm.contentType, "application/wasm")
+        XCTAssertEqual(wasm.body.prefix(4), Data([0, 97, 115, 109]))
+        XCTAssertEqual(wasm.headers["Cross-Origin-Resource-Policy"], "same-origin")
+    }
+
     func testCustomSuffixIsCanonicalAndReservedOrUnsafeLabelsFail() throws {
         let custom = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: ".atelier"
         )
         XCTAssertEqual(custom.relaySuffix, "atelier")
@@ -48,6 +70,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
             XCTAssertThrowsError(
                 try NoctwebPublisherSurface(
                     hostSigningPublicKey: key,
+                    relaySigningPublicKey: relayKey,
                     operatorSuffix: suffix
                 )
             )
@@ -55,6 +78,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
         XCTAssertThrowsError(
             try NoctwebPublisherSurface(
                 hostSigningPublicKey: Data(repeating: 1, count: 31),
+                relaySigningPublicKey: relayKey,
                 operatorSuffix: nil
             )
         )
@@ -63,6 +87,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
     func testRoutesAreExactMethodBoundedAndKeepRelaySurfaceSeparate() throws {
         let surface = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: nil
         )
         let redirect = try XCTUnwrap(surface.response(method: "GET", uri: "/noctweb"))
@@ -84,6 +109,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
     func testPublisherParentHasExternalAssetsAndStrictCSP() throws {
         let surface = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: nil
         )
         let page = try XCTUnwrap(surface.response(method: "GET", uri: "/noctweb/"))
@@ -97,7 +123,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
         XCTAssertFalse(html.contains(#"href="http"#))
         XCTAssertEqual(
             page.headers["Content-Security-Policy"],
-            "default-src 'none'; script-src 'self'; style-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; worker-src 'none'; manifest-src 'none'"
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; worker-src 'none'; manifest-src 'none'"
         )
         XCTAssertEqual(page.headers["X-Frame-Options"], "DENY")
     }
@@ -105,6 +131,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
     func testPublisherScriptPreservesIdentityHostingAndSandboxBoundaries() throws {
         let surface = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: nil
         )
         let response = try XCTUnwrap(surface.response(
@@ -118,22 +145,24 @@ final class NoctwebPublisherWebUITests: XCTestCase {
         for expected in [
             "indexedDB.open",
             #"generateKey("#,
-            #"{ name: "Ed25519" }"#,
-            "privateKey.extractable",
+            "_noctweave_sig_keypair",
+            "_noctweave_sig_sign",
             #"fetch("/relay""#,
             #"module: "nw.net-host""#,
             "crypto.getRandomValues",
             "randomBytes(32)",
             "org.noctweave.net/host-release/v1",
-            "org.noctweave.net/hosting-receipt/v1",
-            "noctweb-hosted-capsule-v1",
-            "noctweb-lab-v3",
-            "org.noctweave.noctweb/signed-head/v3",
-            "org.noctweave.noctweb/head-hash/v1",
+            "org.noctweave.net/hosting-receipt/v2",
+            "noctweb-hosted-capsule-v2",
+            "noctweb-lab-v4",
+            "org.noctweave.noctweb/signed-head/v4",
+            "org.noctweave.noctweb/head-hash/v2",
             "previousCapsuleObjectID",
             "previousHeadID",
             #"relayRequest("bind""#,
             "verifyNameBinding",
+            "Noctweave/NetHostNameBinding/v2",
+            "Noctweave/NoctwebHostNameResolution/v3",
             "Relay returned an invalid signed name binding",
             "Revision hosted, named, and receipt verified",
             "Hosting receipt signature verification failed",
@@ -200,6 +229,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
         XCTAssertFalse(script.contains(#"createObjectStore("identities")"#))
         XCTAssertFalse(script.contains(#"createObjectStore("publications")"#))
         XCTAssertTrue(script.contains("Publisher vault changed in another tab"))
+        XCTAssertFalse(script.contains("Ed25519"))
         XCTAssertFalse(script.contains("sessionStorage"))
         XCTAssertFalse(script.contains("cdn."))
         XCTAssertFalse(script.contains("Finalized"))
@@ -211,6 +241,7 @@ final class NoctwebPublisherWebUITests: XCTestCase {
     func testPublisherShellThemeDoesNotOwnGeneratedWebsiteAccentOrContent() throws {
         let surface = try NoctwebPublisherSurface(
             hostSigningPublicKey: key,
+            relaySigningPublicKey: relayKey,
             operatorSuffix: nil
         )
         let response = try XCTUnwrap(surface.response(method: "GET", uri: "/noctweb/assets/app.js"))

@@ -595,7 +595,7 @@ private final class RendezvousRelayTCPHarness {
             rendezvousTransportEnabled: enabled
         )
         let relayIdentityRuntime = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 16)

@@ -1,8 +1,9 @@
 # NoctweaveCLI messaging reference
 
-NoctweaveCLI exercises the clean Noctweave 1.0 pairwise and group architecture.
+The CLI requires Direct v5 for live pairing and messaging. It reads retired
+Direct v4 relationships and experimental group records from local state.
 
-## Baseline
+## Relay diagnostics and local state
 
 ```sh
 swift run --package-path NoctweaveCore NoctweaveCLI help
@@ -11,10 +12,7 @@ swift run --package-path NoctweaveCore NoctweaveCLI health --relay http://127.0.
 swift run --package-path NoctweaveCore NoctweaveCLI info --relay http://127.0.0.1:9340
 ```
 
-The health and info commands are `nw.core@2` operations sent through `/relay`;
-they are not separate HTTP compatibility endpoints.
-
-## Local persona state
+The health and info commands send `nw.core@2` operations through `/relay`.
 
 ```sh
 swift run --package-path NoctweaveCore NoctweaveCLI init \
@@ -24,159 +22,68 @@ swift run --package-path NoctweaveCore NoctweaveCLI init \
 swift run --package-path NoctweaveCore NoctweaveCLI status
 ```
 
-The default state lives under the user's application-support directory and is
-encrypted with an independently protected local rollback anchor. The display
-name is local-only; it is not registered or disclosed. A custom `--state` path
-is allowed, but its parent must be owned by the caller and not group- or
-world-writable. `--plaintext true` is only for bounded tests.
+Default state lives in the user's application-support directory. It is
+encrypted with an independently protected local rollback anchor. A custom
+`--state` path uses a caller-owned private directory. Debug builds offer
+`--plaintext true` for disposable fixtures. Names and other persona labels
+stay local.
 
-## One-use relationship preparation
+## Direct v5
 
-Each side independently creates fresh relationship keys and a fresh opaque
-receive route:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI prepare-participant \
-  --state alice.json --relay https://relay.example \
-  --relationship-pseudonym "Night orchid" --out alice-participant.json
-
-swift run --package-path NoctweaveCore NoctweaveCLI prepare-participant \
-  --state bob.json --relay https://relay.example \
-  --relationship-pseudonym "Quiet ember" --out bob-participant.json
-
-swift run --package-path NoctweaveCore NoctweaveCLI pairing-invitation \
-  --state alice.json --offer-out alice-offer.json \
-  --invitation-out alice-invitation.json --lifetime 600
-```
-
-The invitation is one-use ephemeral rendezvous material. The prepared
-participant file contains local secret state and must be protected. Complete
-introductions travel only inside the authenticated rendezvous channel.
-
-Run both rendezvous pumps while the invitation is live:
+Use `pair-v5-relay` on both peers with a TLS relay and initialized encrypted
+state. Exchange the fresh authority files over an authenticated channel and
+transfer the enrollment file confidentially. Send the enrollment digest over
+an independently authenticated channel. The pairing result reports the fresh
+relationship ID and conversation ID once the application routes are installed.
+Use `relationships-v5` to recover the installed relationship ID and relay
+address from local state.
 
 ```sh
-# responder
-swift run --package-path NoctweaveCore NoctweaveCLI pair-accept \
-  --state bob.json --invitation-file alice-invitation.json \
-  --participant-file bob-participant.json --relay https://relay.example
-
-# offerer, concurrently
-swift run --package-path NoctweaveCore NoctweaveCLI pair-offer \
-  --state alice.json --offer-file alice-offer.json \
-  --participant-file alice-participant.json --relay https://relay.example
+swift run --package-path NoctweaveCore NoctweaveCLI relationships-v5 --state alice.json
+swift run --package-path NoctweaveCore NoctweaveCLI send-v5 \
+  --state alice.json --relay https://relay.example --relationship <uuid> \
+  --transaction <retry-uuid> --text-file message.private
+swift run --package-path NoctweaveCore NoctweaveCLI sync-v5 \
+  --state bob.json --relay https://relay.example --relationship <uuid>
 ```
 
-The process-local rendezvous session keys are intentionally not serializable.
-If either pump is interrupted, let the short-lived lanes expire and create a
-fresh invitation; never export or clone the live pairing state.
+Retry a send with the same transaction UUID and exact message bytes. After
+sync, use `receipt-v5` to publish evidence of committed delivery,
+`inbox-v5` to export messages to a private file, and `ack-v5` to clear saved
+counters locally. A relay acceptance and a peer delivery receipt establish
+different events.
 
-## Messaging
+`maintain-v5` renews a live receive lease. Use the recovery exchange after
+both leases expire or when local sync detects a relay retention gap. The
+peers install replacement routes and replay the exact retained envelopes
+before resuming sends. Follow the
+[CLI enrollment, delivery and recovery commands](../../../NoctweaveDocumentation/noctweave_cli_usage.md#fresh-direct-v5-enrollment)
+for flags, retries and continuation files.
 
-After the rendezvous result has been durably added to each local persona:
+## Archives and local removal
 
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI relationships --state alice.json
-swift run --package-path NoctweaveCore NoctweaveCLI send \
-  --state alice.json --relationship <uuid> --text-file message.txt
-swift run --package-path NoctweaveCore NoctweaveCLI sync \
-  --state bob.json --relationship <uuid> --max 256
-```
-
-One logical event, one retry-stable intent, per-route ciphertext packets, and
-a route-local cursor are distinct objects. Cursor commit occurs
-only after verification, decryption, and durable local application.
-
-Plaintext is accepted only through a bounded regular file so it does not appear
-in process arguments. Symlinks, devices, FIFOs, oversized inputs, and path races
-are rejected.
-
-## Durable groups
-
-Choose and retain a stable UUID before group creation so a retry resumes the
-same durable operation:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI group-create \
-  --group <stable-uuid> --relay https://relay.example
-swift run --package-path NoctweaveCore NoctweaveCLI group-send \
-  --group <uuid> --text-file message.txt
-swift run --package-path NoctweaveCore NoctweaveCLI group-sync \
-  --group <uuid> --max 256 --pages 8
-swift run --package-path NoctweaveCore NoctweaveCLI group-maintain --group <uuid>
-```
-
-Admission is an explicit artifact flow:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI group-invite-request \
-  --group <uuid> --out invitation.json
-swift run --package-path NoctweaveCore NoctweaveCLI group-admission-prepare \
-  --invitation-file invitation.json --relay https://relay.example \
-  --response-out response.json
-swift run --package-path NoctweaveCore NoctweaveCLI group-add-member \
-  --group <uuid> --invitation-file invitation.json \
-  --response-file response.json --join-out join.json
-swift run --package-path NoctweaveCore NoctweaveCLI group-join-accept \
-  --admission <uuid> --join-file join.json
-```
-
-`group-admission-prepare` prints the saved admission UUID in its JSON result;
-use that exact value for `group-join-accept` and admission resume commands. If
-the original output is unavailable, `group-admissions` lists the same durable
-admission instead of creating another one.
-
-Invitation, response, and join files contain private or bearer material. Move
-them only through an independently authenticated encrypted channel. The CLI
-installs them as mode `0600`, refuses to clobber different bytes, and accepts an
-identical existing file only as an idempotent retry. Each group member has a
-fresh group-only credential; no persona or pairwise key becomes group authority.
-
-Group operations always emit their durable operation identifiers. Incomplete
-relay effects also return a nonzero status after JSON: `75` retryable, `77`
-authorization recovery required, `69` relay rejected, or `76` malformed relay
-response. For `77`, inspect `group-status` and the saved operation, repair the
-affected local receive route with `group-maintain` when possible, then resume
-the exact operation. If its bearer capability is no longer available, explicit
-operator recovery is required; the CLI has no hidden credential bypass. For
-the other incomplete outcomes, correct the reported relay condition and use
-`group-resume --group <uuid> --operation <uuid>`.
-
-## Relationship maintenance
-
-Use `HeadlessMessagingClient` for the full public maintenance surface:
-
-- `renewRelationshipPrekeyIfNeeded`
-- `prepareRouteRollover` / `beginRouteRollover`
-- targeted route probing and automatic make-before-break promotion
-- `finalizeDrainedRoutes`
-- explicit `sendContinuityOffer` when local policy permits
-- explicit `markRead`; read receipts are never automatic
-
-These operations affect one relationship only.
-
-## Persona burn
+Use `relationships` to list retired v4 records and `history --relationship
+<uuid> --out <private-file>` to export confirmed local messages. Fresh v5
+enrollment establishes an independent relationship with a former peer.
+Use `groups`, `group-status`, `group-events` and `group-admissions` for local
+inspection of saved experimental group records. The
+[Swift public API](../../../NoctweaveDocumentation/noctweave_core_public_api.md)
+covers SDK integration separately.
 
 ```sh
 swift run --package-path NoctweaveCore NoctweaveCLI burn-persona \
   --state alice.json --confirm BURN --replacement-name "new local label"
 ```
 
-Burn deletes the active local persona state and creates an unrelated local
-container. No continuity link is emitted.
+Burn commits the retired relationship identifiers to the rollback-anchored
+local journal before replacing the active persona. For complete local erasure, run
+`erase-local-state` without a confirmation to obtain the token bound to that
+state path, verify the target, then repeat with the exact token.
 
-Complete local erasure uses a token bound to the canonical state path. Run once
-with a missing/stale confirmation to obtain the exact token, then repeat with
-`--confirm ERASE:<path-hash>`. Group deletion works the same way with
-`DELETE-GROUP:<uuid>:<state-hash>`. These tokens prevent a confirmation copied
-from authorizing a different target.
+## Private inputs and outputs
 
-## Safety
-
-- Never copy live ratchet or route-capability state into another process.
-- Never log private participant files, rendezvous secrets, route capabilities,
-  decrypted payloads, or state-store keys.
-- Prefer `--auth-file`; literal secrets may leak through process listings.
-- Treat nonzero group-operation exits as durable recovery state, not as permission
-  to generate a replacement group or artifact.
-- A relay acceptance is not peer storage. A peer-storage receipt is not read.
+Keep private invitation, continuation, message and state files private. The
+CLI installs private output in mode `0600` and accepts existing identical
+bytes as an idempotent retry. Provide a relay bearer token through
+`--auth-file`. Keep decrypted payloads, route capabilities and local keys
+out of logs.

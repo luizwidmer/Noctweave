@@ -48,7 +48,7 @@ final class HeadlessGroupProductAPITests: XCTestCase {
         )
         let prepared = try await joiner.prepareGroupAdmission(
             groupID: created.groupID,
-            invitationBindingDigest: Data(repeating: 0xA9, count: 32),
+            invitationBindingDigest: Data(repeating: 0xA9, count: GroupExperimentalParameters.active.digestBytes),
             relay: endpoint,
             contentTypes: capabilities,
             expiresAt: Date().addingTimeInterval(3_600)
@@ -96,7 +96,7 @@ final class HeadlessGroupProductAPITests: XCTestCase {
         XCTAssertEqual(created.signedState.epoch, 1)
         XCTAssertEqual(created.receiveRoute.announcement.stateEpoch, 1)
 
-        let binding = Data(repeating: 0xA1, count: 32)
+        let binding = Data(repeating: 0xA1, count: GroupExperimentalParameters.active.digestBytes)
         let admission = try await member.prepareGroupAdmission(
             groupID: created.groupID,
             invitationBindingDigest: binding,

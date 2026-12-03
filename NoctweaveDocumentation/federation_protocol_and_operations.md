@@ -23,15 +23,16 @@ Changing modes creates a different network; it is not an implicit bridge.
 
 ## Relay identities
 
-Each relay has a persistent ML-DSA-65 identity. The private key is generated
-once and stored with operator secrets. Its signed identity claim binds:
+Each relay generates a persistent ML-DSA-87 identity in a fresh data
+directory. The V2 claim signs the canonical JSON fields after the
+`Noctweave/RelayIdentityClaim/v2` domain and a NUL byte. Its signature covers
 
-- the relay ID derived from the ML-DSA public key;
+- the relay ID, encoded as `nwr2` followed by the 96 lowercase hex digits of SHA-384 over the public key;
 - relay role, federation mode, and federation name;
 - externally reachable endpoints and transports;
-- the capability-manifest digest;
+- the SHA-384 digest of the canonical capability manifest;
 - a Noctweb suffix for every federated standard or host relay, plus an optional
-  host receipt key;
+  independent 2,592-byte ML-DSA-87 host receipt key;
 - a monotonic sequence and bounded validity interval.
 
 Peers fetch live relay information and verify this claim before trusting an
@@ -39,7 +40,19 @@ endpoint. TLS authenticates the transport deployment; the relay identity
 authenticates the Noctweave operator endpoint across proxy or certificate
 changes.
 
-Key rotation is a transition signed by both the old and new ML-DSA keys. A
+Coordinator directories use a separate ML-DSA-87 key. A V2 directory
+snapshot signs canonical JSON after the `Noctweave/FederationDirectorySnapshot/v2`
+domain and a NUL byte. Clients enroll the coordinator's new 2,592-byte
+directory public key and verify the 4,627-byte signature with that pin.
+The coordinator key loader uses `coordinator_directory_signing_key_v2`
+for a persistent V2 key bundle and rejects a directory containing a V1
+key file. Generate a fresh directory key and provision its public key
+for each client or peer that verifies directory snapshots.
+The JavaScript relay client checks the wire format. JavaScript consumers
+that make trust decisions must also verify signatures with their enrolled
+keys.
+
+Rotation between V2 identities is a transition signed by both ML-DSA-87 keys. A
 rotation keeps the relay's namespace ownership while replacing its relay ID.
 An unsigned replacement is a different relay.
 
@@ -84,18 +97,17 @@ For manual or curated federation, start the successor relay under its new key
 at an admitted endpoint before submitting the rotation; an offline successor
 will be rejected and can retry when reachable.
 
-These admission checks affect new claims and rotations. They cannot identify
-or safely reassign suffixes that were persisted before the checks. Operators
-upgrading an existing federation should review its namespace ledger and trusted
-client snapshots for unexpected owners before relying on them. Do not
-automatically clear or reassign historical ownership or tombstones.
+A new V2 relay requires its own data directory, peer trust configuration,
+and namespace state. Preserve the old directory separately. Establish peer
+pins and namespace claims using the freshly generated V2 identity.
 
 ## Consensus snapshots
 
 Relays expose a canonical, signed namespace snapshot through
 `nw.federation@1 namespace`. A snapshot read signs the relay's already
-accepted ledger state and may refresh its own configured claim. It does not
-assign suffixes from discovery records.
+accepted ledger state and may refresh its own configured claim. V2
+snapshots use SHA-384 for their record and predecessor digests and
+ML-DSA-87 for signatures. Namespace authority requires a signed claim.
 A client accepts a snapshot only when:
 
 1. its federation mode and name match the selected network profile;

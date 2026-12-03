@@ -1,8 +1,26 @@
-FROM coturn/coturn:4.18.0-r0-alpine@sha256:c29135c08565810d37053f384584392b7c24b69570fc81a721b878d6fe63e04e
+FROM coturn/coturn:4.19.2-r0-alpine@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01
 
 USER root
 RUN apk upgrade --no-cache \
     && apk add --no-cache 'brotli-libs>=1.2.1-r0' bind-libs bind-tools
+
+# Alpine aports f8081b25590214e2695a4faa77c7892bd902a4e8 supplies the patched library.
+# Verify the single package with the stable image's Alpine keys and keep its repositories unchanged.
+RUN set -eu; \
+    arch="$(apk --print-arch)"; \
+    case "$arch" in \
+        aarch64) sqlite_sha256=e92861972b07c848fbf7e2e5ed20ca872c00f3a87550d01a5f7820d4d02df526 ;; \
+        x86_64) sqlite_sha256=5dfd76936e795efd988d6bad4949b8d20c410d6dc9dd256da884111f668f3915 ;; \
+        *) echo "No verified SQLite package for Alpine architecture $arch" >&2; exit 1 ;; \
+    esac; \
+    sqlite_apk=/tmp/sqlite-libs-3.54.1-r0.apk; \
+    wget -O "$sqlite_apk" "https://dl-cdn.alpinelinux.org/alpine/edge/main/$arch/sqlite-libs-3.54.1-r0.apk"; \
+    echo "$sqlite_sha256  $sqlite_apk" | sha256sum -c; \
+    apk verify "$sqlite_apk"; \
+    apk add --no-cache --no-network "$sqlite_apk"; \
+    rm "$sqlite_apk"; \
+    apk info -e 'sqlite-libs=3.54.1-r0'
+
 USER nobody:nogroup
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["sh", "-c", "test \"$(cat /proc/1/comm)\" = turnserver"]

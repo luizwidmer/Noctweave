@@ -1120,6 +1120,15 @@ final class NoctweaveCoreTests: XCTestCase {
         XCTAssertNil(configuration.coordinatorDirectorySigningPrivateKey)
         XCTAssertEqual(configuration.curatedCoordinatorQuorum, 16)
         XCTAssertEqual(configuration.federationAllowList.count, 256)
+
+        let coordinator = RelayConfiguration(
+            kind: .coordinator,
+            coordinatorDirectorySigningPrivateKey: Data(repeating: 1, count: 16_385)
+        )
+        XCTAssertEqual(coordinator.coordinatorDirectorySigningPrivateKey, Data())
+        XCTAssertThrowsError(try FederationDirectorySignature.privateKeyDataThrowing(
+            from: coordinator.coordinatorDirectorySigningPrivateKey
+        ))
     }
 
     func testRatchetRecoveryPolicyClassifiesRecoverableFailures() throws {
@@ -1159,7 +1168,7 @@ final class NoctweaveCoreTests: XCTestCase {
     }
 
     func testOpenFederationDHTRecordValidatesSignedRelayAdvertisement() throws {
-        let signingKey = try SigningKeyPair.generate()
+        let signingKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let endpoint = RelayEndpoint(
             host: "relay.example.org",
             port: 443,
@@ -1179,14 +1188,29 @@ final class NoctweaveCoreTests: XCTestCase {
             )
         )
         XCTAssertEqual(record.signatureAlgorithm, OpenFederationDHTRecord.signatureAlgorithm)
+        XCTAssertEqual(record.version, 2)
+        XCTAssertTrue(record.namespace.hasPrefix("noctweave-open-v2:"))
+        XCTAssertEqual(record.relayIdentityDigest.count, 96)
+        XCTAssertEqual(record.signature.count, 4_627)
         XCTAssertEqual(
             record.relayIdentityDigest,
             OpenFederationDHTRecord.relayIdentityDigest(publicKey: signingKey.publicKeyData)
         )
     }
 
+    func testOpenFederationDHTRecordRejectsDeprecatedSigningKey() throws {
+        let deprecatedKey = try MLDSAAlgorithm.mlDsa65.generateKeyPair()
+        XCTAssertThrowsError(try OpenFederationDHTRecord.signed(
+            endpoint: RelayEndpoint(host: "relay.example.org", port: 443, useTLS: true, transport: .http),
+            federationName: "open-net",
+            signingKey: deprecatedKey
+        )) {
+            XCTAssertEqual($0 as? OpenFederationDHTRecordError, .invalidStructure)
+        }
+    }
+
     func testOpenFederationDHTRecordRejectsTamperedEndpoint() throws {
-        let signingKey = try SigningKeyPair.generate()
+        let signingKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let record = try OpenFederationDHTRecord.signed(
             endpoint: RelayEndpoint(host: "relay.example.org", port: 443, useTLS: true, transport: .websocket),
             federationName: "poison-test",
@@ -1210,7 +1234,7 @@ final class NoctweaveCoreTests: XCTestCase {
         }
 
         let wrongVersion = OpenFederationDHTRecord(
-            version: 99,
+            version: 1,
             namespace: record.namespace,
             relayIdentityDigest: record.relayIdentityDigest,
             endpoint: record.endpoint,
@@ -1247,7 +1271,7 @@ final class NoctweaveCoreTests: XCTestCase {
         let record = try OpenFederationDHTRecord.signed(
             endpoint: RelayEndpoint(host: "relay.example.org", port: 443, useTLS: true, transport: .websocket),
             federationName: "one-open-net",
-            signingKey: try SigningKeyPair.generate()
+            signingKey: try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
 
         XCTAssertThrowsError(
@@ -1258,7 +1282,7 @@ final class NoctweaveCoreTests: XCTestCase {
     }
 
     func testOpenFederationDHTRecordRejectsExpiredAndOverlongRecords() throws {
-        let signingKey = try SigningKeyPair.generate()
+        let signingKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let endpoint = RelayEndpoint(host: "relay.example.org", port: 443, useTLS: true, transport: .websocket)
         let expired = try OpenFederationDHTRecord.signed(
             endpoint: endpoint,
@@ -1313,7 +1337,7 @@ final class NoctweaveCoreTests: XCTestCase {
         let record = try OpenFederationDHTRecord.signed(
             endpoint: RelayEndpoint(host: "relay.example.org", port: 9339, useTLS: false, transport: .tcp),
             federationName: "secure-only",
-            signingKey: try SigningKeyPair.generate()
+            signingKey: try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
 
         XCTAssertThrowsError(
@@ -1428,7 +1452,7 @@ final class NoctweaveCoreTests: XCTestCase {
 
     func testOpenFederationDHTDiscoveryAppliesHostCapToRelayIdentityHostMoves() throws {
         let now = Date(timeIntervalSince1970: 1_000)
-        let movingKey = try SigningKeyPair.generate()
+        let movingKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let original = try makeDHTRecord(
             host: "original.example.org",
             federationName: "open-net",
@@ -1498,7 +1522,7 @@ final class NoctweaveCoreTests: XCTestCase {
 
     func testOpenFederationDHTDiscoveryHandlesChurnAndStaleRecords() throws {
         let now = Date(timeIntervalSince1970: 1_000)
-        let signingKey = try SigningKeyPair.generate()
+        let signingKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let older = try makeDHTRecord(
             host: "relay.example.org",
             federationName: "open-net",
@@ -1537,7 +1561,7 @@ final class NoctweaveCoreTests: XCTestCase {
         let federationName = "open-net"
         let namespace = OpenFederationDHTRecord.namespace(federationName: federationName)
         let localEndpoint = RelayEndpoint(host: "local-relay.example.org", port: 443, useTLS: true, transport: .websocket)
-        let localKey = try SigningKeyPair.generate()
+        let localKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
         let remoteRecord = try makeDHTRecord(host: "remote-relay.example.org", federationName: federationName, issuedAt: now)
         let transport = MockOpenFederationDHTTransport(recordsByNamespace: [namespace: [remoteRecord]])
         var engine = OpenFederationDHTDiscoveryEngine(
@@ -1679,7 +1703,7 @@ final class NoctweaveCoreTests: XCTestCase {
             _ = try await engine.refresh(
                 transport: transport,
                 localEndpoint: RelayEndpoint(host: "relay.example.org", port: 443, useTLS: true, transport: .websocket),
-                signingKey: try SigningKeyPair.generate(),
+                signingKey: try MLDSAAlgorithm.mlDsa87.generateKeyPair(),
                 now: Date(timeIntervalSince1970: 1_000)
             )
             XCTFail("Expected disabled DHT discovery to throw before transport access")
@@ -1707,7 +1731,7 @@ final class NoctweaveCoreTests: XCTestCase {
             _ = try await engine.refresh(
                 transport: transport,
                 localEndpoint: RelayEndpoint(host: "127.0.0.1", port: 443, useTLS: true, transport: .websocket),
-                signingKey: try SigningKeyPair.generate(),
+                signingKey: try MLDSAAlgorithm.mlDsa87.generateKeyPair(),
                 now: Date(timeIntervalSince1970: 1_000)
             )
             XCTFail("Expected non-public local advertisement to be rejected")
@@ -2541,7 +2565,7 @@ final class NoctweaveCoreTests: XCTestCase {
         let coordinatorEndpoint = RelayEndpoint(host: "127.0.0.1", port: 39464)
         let nodeEndpoint = RelayEndpoint(host: "127.0.0.1", port: 39463)
         let federation = FederationDescriptor(mode: .curated, name: "mesh-a")
-        let nodeIdentity = try RelayIdentityKeyMaterialV1.generate()
+        let nodeIdentity = try RelayIdentityKeyMaterialV2.generate()
         let nodeSuffix = try XCTUnwrap(
             NoctwebRelaySuffixV1(rawValue: ".mesh-a-node")
         )
@@ -2644,7 +2668,7 @@ final class NoctweaveCoreTests: XCTestCase {
         let nodeEndpoint = RelayEndpoint(host: "127.0.0.1", port: 39487)
         let token = "mesh-secret-token"
         let federation = FederationDescriptor(mode: .curated, name: "mesh-token")
-        let nodeIdentity = try RelayIdentityKeyMaterialV1.generate()
+        let nodeIdentity = try RelayIdentityKeyMaterialV2.generate()
         let nodeSuffix = try XCTUnwrap(
             NoctwebRelaySuffixV1(rawValue: ".mesh-token-node")
         )
@@ -3624,14 +3648,14 @@ final class NoctweaveCoreTests: XCTestCase {
     private func makeDHTRecord(
         host: String,
         federationName: String?,
-        signingKey: SigningKeyPair? = nil,
+        signingKey: MLDSAKeyPair? = nil,
         issuedAt: Date,
         lifetimeSeconds: TimeInterval = 300
     ) throws -> OpenFederationDHTRecord {
         try makeDHTRecord(
             endpoint: RelayEndpoint(host: host, port: 443, useTLS: true, transport: .websocket),
             federationName: federationName,
-            signingKey: try signingKey ?? SigningKeyPair.generate(),
+            signingKey: try signingKey ?? MLDSAAlgorithm.mlDsa87.generateKeyPair(),
             issuedAt: issuedAt,
             lifetimeSeconds: lifetimeSeconds
         )
@@ -3640,14 +3664,14 @@ final class NoctweaveCoreTests: XCTestCase {
     private func makeDHTRecord(
         endpoint: RelayEndpoint,
         federationName: String?,
-        signingKey: SigningKeyPair? = nil,
+        signingKey: MLDSAKeyPair? = nil,
         issuedAt: Date,
         lifetimeSeconds: TimeInterval = 300
     ) throws -> OpenFederationDHTRecord {
         try OpenFederationDHTRecord.signed(
             endpoint: endpoint,
             federationName: federationName,
-            signingKey: try signingKey ?? SigningKeyPair.generate(),
+            signingKey: try signingKey ?? MLDSAAlgorithm.mlDsa87.generateKeyPair(),
             issuedAt: issuedAt,
             lifetimeSeconds: lifetimeSeconds
         )

@@ -46,7 +46,7 @@ git clone https://github.com/luizwidmer/Noctweave.git
 cd Noctweave
 ```
 
-You need [Docker](https://www.docker.com/), Node.js 20+, and Bun 1.3+ for this
+You need [Docker](https://www.docker.com/), Node.js 22+, and Bun 1.4.5+ for this
 smoke path. Swift builds `NoctweaveCore`, `NoctweaveCLI`, and
 `NoctweaveRelayServer`. Bun installs the JavaScript dependencies and also
 builds the optional Electrobun launchers.
@@ -117,13 +117,14 @@ transport is available to integrations that supply that boundary.
 | Run a relay | [`NoctweaveRelayServer/`](NoctweaveRelayServer/) |
 | Carry relay traffic over Reticulum | [`ReticulumBridge`](NoctweaveRelayServer/ReticulumBridge/) |
 | Build a browser or Node client | [NoctweaveJS](https://github.com/luizwidmer/NoctweaveJS) |
-| Build a stateful Noctweb site | [`nw.noctweb-data@1`](NoctweaveDocumentation/noctweb_data_service_v1.md) |
+| Build a stateful Noctweb site | [`nw.noctweb-data@2`](NoctweaveDocumentation/noctweb_data_service_v2.md) |
 | Integrate from Swift | [`NoctweaveCore/`](NoctweaveCore/) |
 | Script personas, relationships, and messages | [`NoctweaveCLI`](NoctweaveDocumentation/noctweave_cli_usage.md) |
 | Automate relay and messaging integration | [`noctweave-messaging-relay` skill](AgentSkills/noctweave-messaging-relay/SKILL.md) |
 | Review the 1.0 architecture | [`Noctweave 1.0 architecture`](NoctweaveDocumentation/noctweave_architecture_revision_v2.md) |
 | Review the protocol | [`Protocol specification`](NoctweaveDocumentation/noctweave_protocol_spec_v1.md) |
-| Integrate one-to-one calls | [`Experimental call protocol`](NoctweaveDocumentation/call_protocol_v1.md) |
+| Track post-quantum migration | [`Migration plan and cryptographic inventory`](NoctweaveDocumentation/pqc_migration_plan.md) |
+| Integrate one-to-one calls | [Experimental Call v2 protocol](NoctweaveDocumentation/call_protocol_v2.md) |
 | Add same-relay pairing discovery | [`Pairing lobby v1`](NoctweaveDocumentation/pairing_lobby_v1.md) |
 | Deploy STUN/TURN for calls | [`coturn traversal guide`](NoctweaveDocumentation/coturn_call_traversal.md) |
 
@@ -200,11 +201,11 @@ swift run --package-path NoctweaveCore NoctweaveCLI init \
   --accept-terms-of-use true
 ```
 
-The CLI supports exact relay diagnostics, encrypted local persona state,
-pairing primitives, direct event send/sync, durable experimental group
-creation/admission/send/sync/maintenance/deletion, and destructive local
-persona burn. It does not publish reusable contact identities. See the
-[CLI usage guide](NoctweaveDocumentation/noctweave_cli_usage.md).
+The CLI supports relay diagnostics, encrypted persona state, fresh Direct v5
+generation 2 pairing, encrypted text and attachments, route recovery, and
+persona burn. Saved v4 history is available locally. Live exchanges require a
+fresh generation 2 relationship with its own authority and endpoint keys.
+[CLI usage guide](NoctweaveDocumentation/noctweave_cli_usage.md)
 
 <a id="noctweave-10-architecture"></a>
 
@@ -215,11 +216,11 @@ An optional bounded sidecar can carry the same exact relay envelopes over
 mesh, TCP, I2P, and custom interface carriers. Noctweave's post-quantum
 identity, session, ratchet, and capability layers remain unchanged.
 
-The public libraries also include an experimental one-to-one call foundation:
-direct-v4 signaling, a fresh ML-KEM-768 call handshake, fixed-bucket
-AES-256-GCM media frames, and optional coturn discovery with short-lived TURN
-credentials. Capture, playback, and media transport remain application
-adapters rather than relay plaintext features.
+The public libraries include experimental one-to-one calls with Direct v5
+signaling, a fresh ML-KEM-1024 handshake, fixed-bucket AES-256-GCM media
+frames, and optional coturn discovery with short-lived TURN credentials.
+Applications provide capture, playback, and media transport.
+[Call protocol](NoctweaveDocumentation/call_protocol_v2.md)
 
 The relay exposes the three-role Noctweave Net topology: `standard` relays
 carry existing private traffic, `passthrough` relays provide bounded one-hop
@@ -244,12 +245,12 @@ inside a fresh PQ-encrypted disposable route. Listings contain no persona or
 relationship identity and expire within two minutes. See the
 [same-relay pairing specification](NoctweaveDocumentation/pairing_lobby_v1.md).
 
-Host-capable relays may additionally enable `nw.noctweb-data@1`, a bounded
+Host-capable relays may additionally enable `nw.noctweb-data@2`, a bounded
 origin-scoped document service for stateful Noctweb sites. It supports public
 catalogs and signed per-site accounts for carts, profiles, and orders without
 exposing arbitrary SQL, server-side code, relay credentials, or global user
 identities to page JavaScript. See the
-[Noctweb data service specification](NoctweaveDocumentation/noctweb_data_service_v1.md).
+[Noctweb data service specification](NoctweaveDocumentation/noctweb_data_service_v2.md).
 
 There are no hosted accounts, developer-operated relays, or required central
 notification services. You choose where every component runs.
@@ -360,9 +361,10 @@ Noctweave builds on established open-source components rather than maintaining
 custom cryptographic implementations or shipping a browser runtime:
 
 - [Open Quantum Safe liboqs](https://github.com/open-quantum-safe/liboqs) supplies
-  ML-KEM-768 and ML-DSA-65. The Docker build pins liboqs `0.16.0` to an immutable
-  commit; Swift uses the vendored XCFramework; JavaScript uses a bounded WASM
-  profile.
+  ML-KEM-1024 and ML-DSA-87 for Direct v5 and relay identity v2, alongside the
+  ML-KEM-768 and ML-DSA-65 primitives used by retired profiles. The Docker build
+  pins liboqs `0.16.0` to an immutable commit. Swift uses the vendored
+  XCFramework and JavaScript uses a bounded WASM provider.
 - [Electrobun](https://electrobun.dev/) packages the optional desktop client and
   relay launcher with native system WebViews.
 - [Reticulum](https://github.com/markqvist/Reticulum) is an optional external
@@ -464,7 +466,7 @@ Technical detail lives in focused documents:
 - [Wire format and test vectors](NoctweaveDocumentation/wire_format_and_test_vectors.md)
 - [Core public API](NoctweaveDocumentation/noctweave_core_public_api.md)
 - [Experimental PQ group design](NoctweaveDocumentation/group_protocol_design.md)
-- [Experimental one-to-one call protocol](NoctweaveDocumentation/call_protocol_v1.md)
+- [Experimental one-to-one call protocol](NoctweaveDocumentation/call_protocol_v2.md)
 - [coturn call traversal and deployment](NoctweaveDocumentation/coturn_call_traversal.md)
 - [Federation protocol and operations](NoctweaveDocumentation/federation_protocol_and_operations.md)
 - [Relay hardening](NoctweaveDocumentation/relay_ops_hardening_guide.md)

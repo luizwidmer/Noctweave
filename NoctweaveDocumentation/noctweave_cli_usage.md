@@ -16,6 +16,7 @@ swift run --package-path NoctweaveCore NoctweaveCLI init \
   --accept-terms-of-use true
 
 swift run --package-path NoctweaveCore NoctweaveCLI status
+swift run --package-path NoctweaveCore NoctweaveCLI relationships-v5
 swift run --package-path NoctweaveCore NoctweaveCLI relationships
 ```
 
@@ -45,234 +46,128 @@ replacement. An exact existing artifact is accepted as an idempotent retry;
 different existing bytes are never clobbered. Output paths may not overlap the
 state file, its pending/lock files, or the command's input artifacts.
 
-## Prepare pairwise material
+## Fresh Direct v5 enrollment
 
-Create a relationship-local endpoint, prekey, and registered opaque receive
-route:
+`pair-v5-relay` authenticates a fresh Direct v5 bootstrap through a
+rendezvous-enabled TLS relay. Both peers need initialized encrypted state.
+Start one command per peer and keep both processes running.
 
 ```sh
-swift run --package-path NoctweaveCore NoctweaveCLI prepare-participant \
-  --relay https://relay.example \
-  --relationship-pseudonym "night orchid" \
-  --out ./participant.private.json
+# Initiator
+swift run --package-path NoctweaveCore NoctweaveCLI pair-v5-relay \
+  --role initiator --relay https://relay.example --state ./initiator-state.json \
+  --authority-out ./initiator.pub --peer-authority-file ./responder.pub \
+  --enrollment-out ./enrollment.private --digest-out ./enrollment.sha384
+
+# Responder
+swift run --package-path NoctweaveCore NoctweaveCLI pair-v5-relay \
+  --role responder --relay https://relay.example --state ./responder-state.json \
+  --authority-out ./responder.pub --peer-authority-file ./initiator.pub \
+  --enrollment-file ./enrollment.private --trusted-digest-file ./enrollment.sha384
 ```
 
-The output contains private relationship and route authority. It is written
-atomically with mode `0600`; do not publish it as a contact code.
+The filenames are local to each peer. Exchange the raw authority files over
+an authenticated channel. After the initiator writes the enrollment,
+transfer it confidentially to the responder and send the raw SHA-384 digest
+over an independent authenticated channel. Install the input files atomically.
+The responder's private enrollment file must have mode 0600.
 
-Create a one-use contact-pairing rendezvous invitation:
+The command reports `routes-active`, the fresh IDs, and the transcript hash
+after both routes are authenticated and the encrypted state is committed.
+Its exchange keys are process-local, so an interrupted pairing process
+requires fresh files and a new invitation.
+
+### Direct v5 delivery and the release floor
+
+Run the v5 delivery commands with the installed relationship ID, its exact
+relay URL, and the same encrypted state used for pairing. The
+`relationships-v5` command lists the IDs and transport addresses of installed
+v5 relationships without contacting the relay.
+
+| Command | Behavior |
+| --- | --- |
+| `send-v5 --transaction <uuid> --text-file <private-file>` | Stores the message before publication. Retry with the same UUID and content after an interruption. Use `--text-stdin true` for a private input pipe. |
+| `send-v5-attachment --transaction <uuid> --file <path> --mime-type <type/subtype> [--ttl-seconds <seconds>]` | Uploads encrypted file chunks, then publishes the attachment descriptor. Retry with the same UUID, file bytes, media type, and TTL. |
+| `retry-v5-attachment --transaction <uuid>` | Resumes an anchored attachment upload or descriptor publication using the saved transaction. The source file is unnecessary. |
+| `cancel-v5-attachment --transaction <uuid>` | Removes an unfinished upload before a message counter has been assigned. Already uploaded relay chunks expire on their original schedule. |
+| `sync-v5` | Commits a bounded receive page and reports counters. |
+| `inbox-v5 --out <private-file>` | Exports committed messages to a private file for local use. |
+| `fetch-v5-attachment --counter <n> --out <new-private-file>` | Downloads the selected committed v5 attachment from the relationship relay. Saves the file after verifying every chunk and the complete digest. |
+| `ack-v5 --through <counter>` | Clears that prefix from the local inbox after it has been saved. |
+| `maintain-v5` | Renews the live receive lease when at most six hours remain and queues its signed update. |
+| `receipt-v5` | Publishes the latest signed delivery receipt after sync, or retries a receipt whose relay acknowledgement was interrupted. |
+| `recover-v5-initiate --invitation-out <private-file>` | Reserves a five-minute invitation after both v5 leases expire or after local sync records a retention gap. |
+| `recover-v5-accept --invitation-file <private-file>` | Verifies the peer's invitation and reserves it in the local state. |
+| `recover-v5-resume [--wait <seconds>]` | Advances the recovery with the existing relay and protected state. Run it on both endpoints. |
+| `recover-v5-export-invitation --invitation-out <private-file>` | Re-exports a locally authored reserved invitation, including after expiry. |
+| `recover-v5-export --continuation-out <new-private-file> [--previous true]` | Exports sealed proof after the carrier expires. Use `--previous true` to export the most recent completed proof during a newer reservation. Use a fresh private output path for each export. |
+| `recover-v5-import --continuation-file <private-file>` | Verifies a peer's sealed continuation and reports `advanced`, `installed`, or `replacement-required`. |
+| `recover-v5-abandon --abandonment-out <private-file> [--invitation-file <private-file>]` | Retires an exact expired attempt before a local grant is staged and exports the signed proof. Supply the original peer invitation if it was never reserved locally. |
+| `recover-v5-export-abandonment --abandonment-out <private-file>` | Re-exports the latest locally signed abandonment proof after restart or during a newer attempt. |
+| `recover-v5-import-abandonment --abandonment-file <private-file>` | Authenticates the peer's proof and retires the exact expired reservation. |
+| `replay-v5` | Publishes retained application envelopes over the replacement routes before new sends. |
+
+Transfer the recovery invitation confidentially as a private file. If
+the resume wait ends while the invitation is live, repeat the command with
+the same state. If resume reports `waiting-for-continuation`, exchange
+private continuation files using export and import. After an import reports
+`advanced`, export the new proof for the peer. An installed endpoint can
+export again to help the other endpoint finish. After both sides install,
+run `replay-v5` on each endpoint.
+
+If both signed replacement leases expired before an endpoint finished, its
+import can report `replacement-required`. Export its proof for the peer to
+finish the same lineage, then exchange a fresh invitation for the same v5
+relationship and relay. Run `replay-v5` after the new pair installs. A peer
+that renewed an already installed lease may need to wait for its effective
+leases to expire before accepting an expiry-based invitation.
+
+If resume reports `abandonment-required`, export an abandonment proof
+and transfer it confidentially. The other endpoint imports the proof
+before accepting a fresh recovery invitation. A peer that missed the
+original invitation supplies the expired private file to `recover-v5-abandon`.
+The original author can re-export that file if necessary. Keep the same
+v5 relationship, relay, and protected state throughout.
+
+If sync reports a retention gap, the receive cursor and committed inbox stay
+in place. Exchange a recovery invitation with the existing v5 peer to
+replace the pair of routes and replay the exact retained messages.
+
+`send-v5-attachment` accepts a regular file from 1 byte to 8 MiB and a lowercase
+media type without parameters, such as `image/png`. The relay must support
+media blobs. The TTL ranges from 60 to 604,800 seconds and defaults to 86,400
+seconds. It starts when the relay creates the blob. A successful send reports
+the transaction UUID and one-based message counter. `send-v5` sends text.
+
+If the upload expires before the descriptor is staged, cancel the unfinished
+transaction and send again. Use `retry-v5-attachment` with the same UUID after
+an interrupted upload or publication. If the relationship needs route recovery, replay
+publishes the exact retained descriptor. The recipient can fetch its file
+while the encrypted chunks remain on the relay.
+
+`inbox-v5` lists attachment metadata without file bytes or keys. Use the
+message's one-based counter with `fetch-v5-attachment` before acknowledging
+that inbox prefix.
+
+## Local history
+
+Live pairing and messages require Direct v5 generation 2. The CLI enforces
+the signed profile and generation when opening invitations and session state.
+Use a fresh state file to replace a generation 1 preview workspace and keep
+the original file if you need its local data. The optional environment setting `NOCTWEAVE_CLI_MINIMUM_DIRECT_PROFILE`
+accepts only `5`. Use `relationships` to list retired v4 records and export
+their locally committed history to a private file.
 
 ```sh
-swift run --package-path NoctweaveCore NoctweaveCLI pairing-invitation \
-  --offer-out ./pairing-offer.private.json \
-  --invitation-out ./pairing-invitation.share \
-  --lifetime 600
-```
-
-The command writes the offerer's pending state and shareable invitation to
-separate mode-`0600` files. The invitation is a short-lived bearer rendezvous
-capability, but contains no relationship identity or relay route.
-
-Each participant independently prepares its relationship-local material. The
-responder receives only the invitation file:
-
-```sh
-# responder
-swift run --package-path NoctweaveCore NoctweaveCLI pair-accept \
-  --invitation-file ./pairing-invitation.share \
-  --participant-file ./responder.private.json \
-  --relay https://relay.example
-
-# offerer, run concurrently
-swift run --package-path NoctweaveCore NoctweaveCLI pair-offer \
-  --offer-file ./pairing-offer.private.json \
-  --participant-file ./offerer.private.json \
-  --relay https://relay.example
-```
-
-These are live rendezvous pumps. Their process-local session keys are
-deliberately non-serializable. If either command is interrupted, let the
-short-lived lanes expire and create a fresh invitation; do not export live
-session state. Successful pairing stores only each side's local projection of
-the fresh relationship.
-
-## Send and synchronize
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI send \
+swift run --package-path NoctweaveCore NoctweaveCLI history \
   --relationship 00000000-0000-0000-0000-000000000000 \
-  --text-file ./message.private.txt
-
-swift run --package-path NoctweaveCore NoctweaveCLI sync \
-  --relationship 00000000-0000-0000-0000-000000000000 \
-  --max 128
+  --out ./history.private.json
 ```
 
-Sending persists one logical event and exact encrypted route packets before
-publication. For callers that can supply a private pipe, replace `--text-file`
-with `--text-stdin true` on `send` or `group-send`. The two options are mutually
-exclusive; stdin must contain non-empty UTF-8 and is capped at 8 MiB. This
-avoids a plaintext message file and keeps text out of process arguments. The
-older file option remains available for manual workflows, but callers must
-manage that plaintext file themselves. Sync commits a route cursor only after durable local
-processing.
-
-Retry and route maintenance are explicit headless workflows:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI retry-deliveries \
-  --relationship 00000000-0000-0000-0000-000000000000
-
-swift run --package-path NoctweaveCore NoctweaveCLI maintain --all true
-
-swift run --package-path NoctweaveCore NoctweaveCLI resume-rollovers \
-  --relationship 00000000-0000-0000-0000-000000000000
-
-swift run --package-path NoctweaveCore NoctweaveCLI finalize-routes \
-  --relationship 00000000-0000-0000-0000-000000000000
-```
-
-`maintain` renews relationship prekeys and performs make-before-break receive
-route replacement before expiry. Permanent delivery or rollover failures stay
-visible until the operator uses the corresponding `discard-*` command.
-
-## Experimental groups
-
-Create a fresh group-scoped credential and opaque receive route, then send,
-sync, and maintain the group runtime:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI group-create \
-  --group 00000000-0000-0000-0000-000000000000 \
-  --relay https://relay.example
-
-swift run --package-path NoctweaveCore NoctweaveCLI group-send \
-  --group 00000000-0000-0000-0000-000000000000 \
-  --text-file ./group-message.private.txt
-
-swift run --package-path NoctweaveCore NoctweaveCLI group-sync \
-  --group 00000000-0000-0000-0000-000000000000 \
-  --max 128 --pages 8
-
-swift run --package-path NoctweaveCore NoctweaveCLI group-maintain --all true
-```
-
-`group-create` requires an explicit UUID, so an interrupted creation still has
-a known target for `group-status`, maintenance, or exact-operation resume. Do
-not rerun creation after the group has been installed locally; resume the
-reported operation instead. The CLI never silently substitutes a second group
-identity. Group transport commands print their structured result even when
-publication is incomplete, then exit nonzero so automation cannot mistake
-partial progress for completion:
-
-- exit `75`: exact work remains pending for retry;
-- exit `77`: local authorization recovery is required;
-- exit `69`: the relay rejected the operation;
-- exit `76`: the relay response was invalid.
-
-Use `group-resume --group <uuid> --operation <uuid>` or the relevant admission
-resume command after correcting the reported condition. These outcomes retain
-the exact prepared group artifacts; retry does not create a replacement
-transition, Welcome, ciphertext, or deletion tombstone.
-
-For exit `77`, first inspect `group-status` and the saved operation. Repair the
-affected local receive route with `group-maintain` when the route can be
-renewed, then resume the exact operation. If the bearer capability itself is no
-longer available, recovery requires an explicit operator decision; the CLI has
-no implicit credential or authority fallback.
-
-Member admission is deliberately a four-step exchange. Every generated file
-must travel through an independently authenticated and encrypted channel; the
-CLI does not infer a contact, upload invitations, or create an account/device
-service.
-
-```sh
-# Existing authorized member creates the one-use request.
-swift run --package-path NoctweaveCore NoctweaveCLI group-invite-request \
-  --group 00000000-0000-0000-0000-000000000000 \
-  --out ./group-invitation.private.json
-
-# Prospective member creates a fresh group-only credential and receive route.
-swift run --package-path NoctweaveCore NoctweaveCLI group-admission-prepare \
-  --invitation-file ./group-invitation.private.json \
-  --relay https://relay.example \
-  --response-out ./group-admission.private.json
-
-# Preserve the admissionID printed in the command's JSON result.
-
-# Existing member commits the admission and exports the exact join package.
-swift run --package-path NoctweaveCore NoctweaveCLI group-add-member \
-  --group 00000000-0000-0000-0000-000000000000 \
-  --invitation-file ./group-invitation.private.json \
-  --response-file ./group-admission.private.json \
-  --join-out ./group-join.private.json \
-  --role member
-
-# Prospective member consumes its saved one-use admission.
-swift run --package-path NoctweaveCore NoctweaveCLI group-join-accept \
-  --admission 00000000-0000-0000-0000-000000000000 \
-  --join-file ./group-join.private.json
-```
-
-The printed `admissionID` is the durable identifier used by
-`group-join-accept` and admission resume commands. If the output was not
-retained, `group-admissions` lists the locally saved admission; do not prepare
-a replacement.
-
-`group-admission-resume`, `group-admissions`, and `group-resume` recover exact
-saved work after relay or process failure. Group deletion requires a
-target-bound confirmation token:
-
-```text
-DELETE-GROUP:<lowercase-group-uuid>:<first-16-hex-SHA256-of-canonical-current-group-state>
-```
-
-Run `group-delete --group <uuid>` without a valid `--confirm` value to have the
-CLI print the exact expected token, inspect the target, then repeat the command
-with that token. The command creates and durably publishes the signed terminal
-tombstone; a partial publication uses the nonzero outcomes above. The
-implemented `nw.pq-group.experimental-2` provider remains unaudited and is not
-RFC 9420 MLS.
-
-## Relationship-local trust and policy
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI safety-number \
-  --relationship 00000000-0000-0000-0000-000000000000
-
-swift run --package-path NoctweaveCore NoctweaveCLI relationship-policy \
-  --relationship 00000000-0000-0000-0000-000000000000 \
-  --consent accepted \
-  --read-receipts false
-
-swift run --package-path NoctweaveCore NoctweaveCLI block \
-  --relationship 00000000-0000-0000-0000-000000000000
-```
-
-The safety number compares only the disposable authorities for this one
-relationship. Consent, mute, receipt, and block state remain local. Blocking
-clears live relationship work before best-effort route teardown and never
-publishes a global block identity.
-
-Selective continuity is off by default. To disclose a fresh invitation only
-inside one accepted relationship, opt in locally, create an ordinary pairing
-invitation, and send its share file as a signed relationship control:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI continuity-policy \
-  --relationship 00000000-0000-0000-0000-000000000000 \
-  --mode sendOnly
-
-swift run --package-path NoctweaveCore NoctweaveCLI continuity-offer \
-  --relationship 00000000-0000-0000-0000-000000000000 \
-  --invitation-file ./pairing-invitation.share
-```
-
-The receiving peer must separately enable `receiveOnly` or `bidirectional`,
-sync the control event, and export that event's invitation with
-`continuity-invitation --event <uuid> --out <share-file>`. The subsequent
-pairing creates another independent relationship; it does not rotate a global
-identity or prove persona-wide continuity.
+The archive excludes pending sends and requires no relay. To communicate with
+a previous contact, use fresh v5 enrollment. The older experimental group
+commands `groups`, `group-status`, `group-events`, and
+`group-admissions` display saved records locally.
 
 ## Burn
 
@@ -283,8 +178,7 @@ swift run --package-path NoctweaveCore NoctweaveCLI burn-persona \
 ```
 
 Burn removes the old persona record from local state and creates an unrelated
-empty container. It does not publish continuity or preserve recoverable live
-authority.
+empty container. It records retired identifiers locally for the reuse denylist.
 
 To intentionally erase the entire encrypted local database, including all
 personas and group state, use the distinct destructive command:
@@ -305,7 +199,7 @@ repeat it deliberately.
 
 ```sh
 swift run --package-path NoctweaveCore NoctweaveCLI endpoint \
-  --relay wss://relay.example/relay
+  --relay wss://relay.example
 
 swift run --package-path NoctweaveCore NoctweaveCLI health \
   --relay https://relay.example
@@ -316,13 +210,3 @@ swift run --package-path NoctweaveCore NoctweaveCLI info \
 
 Use `--auth-file path` for an operator-supplied bearer token and `--timeout
 seconds` to change the request timeout.
-
-An exact modular relay request can be sent for protocol diagnostics:
-
-```sh
-swift run --package-path NoctweaveCore NoctweaveCLI raw \
-  --relay https://relay.example \
-  --request @request.json
-```
-
-The JSON must match the current module/version/method/body schema exactly.

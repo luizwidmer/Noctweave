@@ -228,32 +228,45 @@ final class OpaqueRouteRuntimeV2Tests: XCTestCase {
             confidentialTransport: true,
             receivedAt: fixture.now
         )
-        let first = try fixture.packet(at: fixture.now.addingTimeInterval(1), fill: 0x81)
+        let oldExpiry = route.lease.expiresAt
+        let beforeRenewal = oldExpiry.addingTimeInterval(-310)
+        let renewalTime = oldExpiry.addingTimeInterval(-305)
+        let afterRenewal = oldExpiry.addingTimeInterval(-304)
+        let retryTime = oldExpiry.addingTimeInterval(1)
+        let syncTime = oldExpiry.addingTimeInterval(2)
+        let first = try fixture.packet(at: beforeRenewal, fill: 0x81)
         _ = try store.appendOpaqueRouteV2(
             OpaqueRouteAppendSubmissionV2(packet: first, sendCapability: fixture.send),
             confidentialTransport: true,
-            receivedAt: fixture.now.addingTimeInterval(1)
+            receivedAt: beforeRenewal
+        )
+        let renewal = try fixture.renewRoute(
+            route,
+            at: renewalTime,
+            through: oldExpiry.addingTimeInterval(3_600)
         )
         let renewed = try store.renewOpaqueRouteV2(
-            fixture.renewRoute(
-                route,
-                at: fixture.now.addingTimeInterval(2),
-                through: fixture.now.addingTimeInterval(14_400)
-            ),
+            renewal,
             confidentialTransport: true,
-            receivedAt: fixture.now.addingTimeInterval(2)
+            receivedAt: renewalTime
         )
         XCTAssertEqual(renewed.lease.renewalSequence, 1)
-        let second = try fixture.packet(at: fixture.now.addingTimeInterval(3), fill: 0x82)
+        let second = try fixture.packet(at: afterRenewal, fill: 0x82)
         _ = try store.appendOpaqueRouteV2(
             OpaqueRouteAppendSubmissionV2(packet: second, sendCapability: fixture.send),
             confidentialTransport: true,
-            receivedAt: fixture.now.addingTimeInterval(3)
+            receivedAt: afterRenewal
         )
-        let page = try store.syncOpaqueRouteV2(
-            fixture.sync(at: fixture.now.addingTimeInterval(4), discriminator: 0x83),
+        let retried = try store.renewOpaqueRouteV2(
+            renewal,
             confidentialTransport: true,
-            receivedAt: fixture.now.addingTimeInterval(4)
+            receivedAt: retryTime
+        )
+        XCTAssertEqual(retried, renewed)
+        let page = try store.syncOpaqueRouteV2(
+            fixture.sync(at: syncTime, discriminator: 0x83),
+            confidentialTransport: true,
+            receivedAt: syncTime
         )
         XCTAssertEqual(page.packets.map(\.routeRevision), [0, 1])
 

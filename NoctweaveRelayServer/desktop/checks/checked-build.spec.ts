@@ -64,7 +64,7 @@ test("Hutch child uses a private cache and ignores inherited binary overrides", 
     HUTCH_ENGINE_BINARY: "/shared/hutch/bin/hutch-engine",
     HUTCH_ELECTROBUN_DEVKIT_ROOT: "/shared/devkit",
     ...(windows ? { LOCALAPPDATA: root } : {}),
-  }, "1.4.4");
+  }, "1.4.5");
   const home = windows ? join(root, "NoctweaveRelayServer", "hutch-store") : join(root, ".local", "hutch-store");
   expect(environment.HUTCH_HOME).toBe(home);
   expect(environment.ELECTROBUN_HUTCH_BINARY).toBeUndefined();
@@ -81,23 +81,24 @@ test("Hutch child uses a private cache and ignores inherited binary overrides", 
 test("Hutch cache rejects a symlink or group-accessible directory", () => fixture((root) => {
   if (process.platform !== "win32") {
     symlinkSync(root, join(root, ".local"));
-    expect(() => privateHutchEnvironment(root, process.env, "1.4.4")).toThrow("real directory");
+    expect(() => privateHutchEnvironment(root, process.env, "1.4.5")).toThrow("real directory");
     rmSync(join(root, ".local"));
     mkdirSync(join(root, ".local"), { mode: 0o700 });
     chmodSync(join(root, ".local"), 0o770);
-    expect(() => privateHutchEnvironment(root, process.env, "1.4.4")).toThrow("mode 0700");
+    expect(() => privateHutchEnvironment(root, process.env, "1.4.5")).toThrow("mode 0700");
   } else {
-    expect(() => privateHutchEnvironment(root, {}, "1.4.4")).toThrow("LOCALAPPDATA");
-    expect(() => privateHutchEnvironment(root, { LOCALAPPDATA: "relative" }, "1.4.4")).toThrow("LOCALAPPDATA");
+    expect(() => privateHutchEnvironment(root, {}, "1.4.5")).toThrow("LOCALAPPDATA");
+    expect(() => privateHutchEnvironment(root, { LOCALAPPDATA: "relative" }, "1.4.5")).toThrow("LOCALAPPDATA");
   }
 }));
 test("desktop tooling rejects affected or unrecognized Bun runtimes", () => {
-  expect(() => requirePatchedBun("1.3.14")).toThrow("Bun 1.4.4");
-  expect(() => requirePatchedBun("1.4.3")).toThrow("Bun 1.4.4");
-  expect(() => requirePatchedBun("1.4.4-canary")).toThrow("Bun 1.4.4");
-  expect(() => requirePatchedBun("")).toThrow("Bun 1.4.4");
-  expect(() => requirePatchedBun("1.4.4")).not.toThrow();
+  expect(() => requirePatchedBun("1.3.14")).toThrow("Bun 1.4.5");
+  expect(() => requirePatchedBun("1.4.3")).toThrow("Bun 1.4.5");
+  expect(() => requirePatchedBun("1.4.4")).toThrow("Bun 1.4.5");
+  expect(() => requirePatchedBun("1.4.5-canary")).toThrow("Bun 1.4.5");
+  expect(() => requirePatchedBun("")).toThrow("Bun 1.4.5");
   expect(() => requirePatchedBun("1.4.5")).not.toThrow();
+  expect(() => requirePatchedBun("1.4.5+build.1")).not.toThrow();
   expect(() => requirePatchedBun("1.5.0")).not.toThrow();
 });
 test("metadata must match app, version, platform and bundle hash", () => fixture((root) => {
@@ -170,6 +171,17 @@ test("v2 rejects an old or undisclosed bundled Bun runtime", () => releaseFixtur
   writeFileSync(build, JSON.stringify({ electrobunVersion: "2.0.5",
     mainProcess: "bun", buildEnvironment: "stable" }));
   publish(); expect(() => verifyReleaseArchive(options)).toThrow("metadata");
+}));
+test("v2 verifies the bundled macOS Bun runtime above the ordinary entry limit", () => releaseFixture((options, root, publish) => {
+  const bundledBunEntry = "Fixture.app/Contents/MacOS/bun";
+  const path = join(root, bundledBunEntry);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, Buffer.alloc(17 * 1024 * 1024));
+  publish();
+  expect(() => verifyReleaseArchive({ ...options, bundledBunEntry })).not.toThrow();
+  rmSync(path);
+  publish();
+  expect(() => verifyReleaseArchive({ ...options, bundledBunEntry })).toThrow("exactly one required member");
 }));
 test("v2 rejects duplicate required archive members", () => releaseFixture((options, root) => {
   execFileSync("tar", ["-rf", join(root, "payload.tar"), "-C", root, options.requiredEntries[0]!]);

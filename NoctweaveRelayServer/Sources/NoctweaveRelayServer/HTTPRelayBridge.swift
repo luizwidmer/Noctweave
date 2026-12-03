@@ -27,6 +27,7 @@ func makeHTTPRelayBridgeBootstrap(
         .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
         .childChannelInitializer { channel in
             let upgrader = NIOWebSocketServerUpgrader(
+                maxFrameSize: boundedRelayRequestLimit(maxMessageBytes),
                 shouldUpgrade: { channel, head in
                     guard head.method == .GET else {
                         return channel.eventLoop.makeFailedFuture(NIOWebSocketUpgradeError.invalidUpgradeHeader)

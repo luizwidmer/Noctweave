@@ -14,6 +14,7 @@ def check_report(
     image_id: str,
     os_family: str,
     brotli: bool,
+    sqlite_version: Optional[str],
     language_type: Optional[str],
     language_target: Optional[str],
     required_packages: List[str],
@@ -83,6 +84,11 @@ def check_report(
         if not match or tuple(map(int, match.groups())) < (1, 2, 1, 0):
             raise ValueError(f"Installed brotli-libs is below 1.2.1-r0: {versions[0]}")
 
+    if sqlite_version is not None:
+        versions = [package.get("Version") for package in os_packages if package.get("Name") == "sqlite-libs"]
+        if versions != [sqlite_version]:
+            raise ValueError(f"Expected sqlite-libs {sqlite_version} in the installed package inventory, found {versions}")
+
     blocked = [
         vulnerability
         for result in results
@@ -107,6 +113,7 @@ def main() -> int:
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--os-family", required=True, choices=("alpine", "ubuntu"))
     parser.add_argument("--brotli-floor", action="store_true")
+    parser.add_argument("--sqlite-version")
     parser.add_argument("--language-type", choices=("gobinary", "python-pkg"))
     parser.add_argument("--language-target")
     parser.add_argument("--required-package", action="append", default=[])
@@ -117,6 +124,7 @@ def main() -> int:
             args.image_id,
             args.os_family,
             args.brotli_floor,
+            args.sqlite_version,
             args.language_type,
             args.language_target,
             args.required_package,

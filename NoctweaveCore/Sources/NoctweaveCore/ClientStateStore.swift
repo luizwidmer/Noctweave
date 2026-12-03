@@ -61,6 +61,7 @@ public actor ClientStateStore {
     private let usesSuppliedEncryptionKey: Bool
     private var encryptionMaterialDestroyed = false
     private var writesSuspended = false
+    private var liveDirectV5Reservations: [Data: UUID] = [:]
     private let rollbackAnchorStore: (any ClientStateRollbackAnchorStore)?
     private let legacyStoreScopeDigest: Data?
     private let legacyRollbackAnchorStore: (any ClientStateRollbackAnchorStore)?
@@ -212,6 +213,1223 @@ public actor ClientStateStore {
         _ state: ClientState,
         replacing expectedState: ClientState?
     ) throws {
+        let expectedJournal = expectedState?.directV5BootstrapJournal ?? DirectV5BootstrapJournal()
+        guard state.directV5BootstrapJournal == expectedJournal else {
+            throw DirectV5BootstrapJournalError.unauthorizedMutation
+        }
+        var expectedMessaging = expectedState?.directV5MessagingState ?? DirectV5MessagingActivationState()
+        let removedPersonaIDs = Set(expectedState?.personas.map(\.id) ?? []).subtracting(state.personas.map(\.id))
+        for personaID in removedPersonaIDs {
+            expectedMessaging.removeSessions(ownedBy: personaID)
+        }
+        guard state.directV5MessagingState == expectedMessaging else {
+            throw DirectV5MessagingActivationError.unauthorizedMutation
+        }
+        try saveAnchoredState(state, replacing: expectedState)
+        if !removedPersonaIDs.isEmpty {
+            liveDirectV5Reservations = liveDirectV5Reservations.filter { !removedPersonaIDs.contains($0.value) }
+        }
+    }
+
+    /// Preserve legacy relationship and conversation IDs before removing legacy records.
+    /// Supply additional IDs from trusted local legacy records held outside this aggregate.
+    public func preserveDirectV5LegacyIdentifiers(additionalIdentifiers: Set<UUID> = []) throws {
+        let current = try loadDirectV5BootstrapState()
+        let candidate = try preservingLegacyIdentifiers(in: current, additionalIdentifiers: additionalIdentifiers)
+        if candidate.directV5BootstrapJournal != current.directV5BootstrapJournal {
+            try saveAnchoredState(candidate, replacing: current)
+        }
+    }
+
+    /// Reserves an authenticated invitation before publishing any bootstrap
+    /// frame. Reopening a reserved exchange does not grant another attempt.
+    public func reserveDirectV5Bootstrap(
+        context: DirectV5Bootstrap.Context,
+        role: DirectV5Bootstrap.Role
+    ) throws -> DirectV5BootstrapJournal.Reservation {
+        let current = try loadDirectV5BootstrapState()
+        var candidate = try preservingLegacyIdentifiers(in: current)
+        let reservation = try candidate.directV5BootstrapJournal.reserve(context: context, role: role)
+        try saveAnchoredState(candidate, replacing: current)
+        liveDirectV5Reservations[reservation.invitationDigest] = current.activePersonaID
+        return reservation
+    }
+
+    /// Consumes a reservation using a verified result before transmitting its
+    /// responder confirmation. Identical commits return the stored receipt.
+    public func recordDirectV5Bootstrap(
+        _ result: DirectV5Bootstrap.AuthenticatedResult
+    ) throws -> DirectV5BootstrapJournal.Receipt {
+        let current = try loadDirectV5BootstrapState()
+        var candidate = try preservingLegacyIdentifiers(in: current)
+        let receipt = try candidate.directV5BootstrapJournal.record(result)
+        if candidate.directV5BootstrapJournal != current.directV5BootstrapJournal {
+            try saveAnchoredState(candidate, replacing: current)
+        }
+        return receipt
+    }
+
+    /// Commits the initial message chains and receipt against the same rollback anchor.
+    func stageDirectV5MessagingSession(
+        _ result: DirectV5Bootstrap.AuthenticatedResult,
+        session: DirectV5MessageSession.State,
+        confirmationAppend: AppendRendezvousTransportV2Request?
+    ) throws -> DirectV5BootstrapJournal.Receipt {
+        try requireLiveDirectV5Reservation(result.context.invitationDigest)
+        guard (result.role == .initiator) == (confirmationAppend == nil) else {
+            throw DirectV5MessagingActivationError.invalidConfirmationAppend
+        }
+        let snapshot = try session.activationSnapshot(for: result)
+        let appendDigest = try confirmationAppend.map(DirectV5MessagingActivationState.confirmationDigest)
+
+        let current = try loadDirectV5BootstrapState()
+        var candidate = try preservingLegacyIdentifiers(in: current)
+        let receipt = try candidate.directV5BootstrapJournal.record(result)
+        try candidate.directV5MessagingState.stage(
+            snapshot: snapshot,
+            invitationDigest: result.context.invitationDigest,
+            confirmationAppendDigest: appendDigest,
+            ownerPersonaID: current.activePersonaID
+        )
+        if candidate.directV5BootstrapJournal != current.directV5BootstrapJournal
+            || candidate.directV5MessagingState != current.directV5MessagingState {
+            try saveAnchoredState(candidate, replacing: current)
+        }
+        return receipt
+    }
+
+    /// Called by the live pairing actor after the relay acknowledges its cached M4 append.
+    func activateDirectV5MessagingSession(
+        _ result: DirectV5Bootstrap.AuthenticatedResult,
+        acceptedAppend: AppendRendezvousTransportV2Request
+    ) throws {
+        try requireLiveDirectV5Reservation(result.context.invitationDigest)
+        guard result.role == .responder else { throw DirectV5MessagingActivationError.invalidConfirmationAppend }
+        let appendDigest = try DirectV5MessagingActivationState.confirmationDigest(acceptedAppend)
+        let current = try loadDirectV5BootstrapState()
+        var candidate = current
+        _ = try candidate.directV5BootstrapJournal.record(result)
+        try candidate.directV5MessagingState.activate(
+            invitationDigest: result.context.invitationDigest, confirmationAppendDigest: appendDigest
+        )
+        if candidate.directV5MessagingState != current.directV5MessagingState {
+            try saveAnchoredState(candidate, replacing: current)
+        }
+    }
+
+    /// Installs both relay routes under the same rollback anchor as the active v5 session.
+    public func installDirectV5Routing(_ completion: DirectV5RelayRouteExchange.Completion) throws {
+        try requireLiveDirectV5Reservation(completion.invitationDigest)
+        let current = try loadDirectV5BootstrapState()
+        var candidate = current
+        try candidate.directV5MessagingState.installRouting(completion, legacyRouteIDs: Self.legacyOpaqueRouteIDs(in: current))
+        if candidate.directV5MessagingState != current.directV5MessagingState {
+            try saveAnchoredState(candidate, replacing: current)
+        }
+    }
+
+    private static func legacyOpaqueRouteIDs(in current: ClientState) -> Set<OpaqueReceiveRouteIDV2> {
+        Set(current.personas.flatMap(\.relationships).flatMap { relationship in
+            relationship.localReceiveRoutes.map(\.route.routeID)
+                + relationship.localAdvertisedRoutes.routes.map(\.routeID)
+                + relationship.peerIdentity.sendRoutes.routes.map(\.routeID)
+                + relationship.pendingRouteRollovers.map(\.clientCapabilities.routeID)
+        })
+    }
+
+    func requireLiveDirectV5Reservation(_ invitationDigest: Data) throws {
+        try Task.checkCancellation()
+        guard !writesSuspended, !encryptionMaterialDestroyed,
+              let owner = liveDirectV5Reservations[invitationDigest],
+              try loadDirectV5BootstrapState().activePersonaID == owner else {
+            throw DirectV5MessagingActivationError.liveReservationRequired
+        }
+    }
+
+    private func loadDirectV5BootstrapState() throws -> ClientState {
+        guard protection == .encrypted, let current = try load() else {
+            throw DirectV5BootstrapJournalError.stateUnavailable
+        }
+        return current
+    }
+
+    enum DirectV5LiveRouteRequirement { case send, receive, neither }
+
+    func directV5RouteRecoveryMaterial(
+        relationshipID: UUID, endpoint: RelayEndpoint, at now: Date = Date()
+    ) throws -> DirectV5RouteRecovery.Material {
+        let current = try loadDirectV5BootstrapState()
+        let entry = current.directV5MessagingState.sessions[try directV5RecoveryIndex(in: current, relationshipID: relationshipID)]
+        let context = try entry.recoveryContext(relay: endpoint)
+        guard entry.recovery.map({ $0.context == context }) != false else { throw DirectV5Delivery.Failure.recoveryInProgress }
+        return .init(
+            session: try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest),
+            context: context, eligibility: entry.recoveryEligibility(at: now)
+        )
+    }
+
+    func directV5RouteRecoveryReservation(relationshipID: UUID) throws -> DirectV5MessagingActivationState.RecoveryReservation? {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        return current.directV5MessagingState.sessions[index].recovery
+    }
+
+    func abandonExpiredDirectV5RouteRecovery(
+        relationshipID: UUID, endpoint: RelayEndpoint, invitationWire: Data? = nil, allowInsecureLoopback: Bool = false,
+        at now: Date = Date()
+    ) throws -> Data {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        try Self.requireDirectV5AbandonmentEndpoint(endpoint, for: entry)
+        let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+        let pending: DirectV5MessagingActivationState.RecoveryReservation
+        if let reserved = entry.recovery {
+            guard invitationWire.map({ $0 == reserved.invitationWire }) != false,
+                  try entry.recoveryContext(relay: endpoint) == reserved.context else {
+                throw DirectV5RouteRecovery.Failure.invalidAbandonment
+            }
+            guard reserved.localGrant == nil, now.timeIntervalSince1970 >= Double(reserved.expiresAt) else {
+                throw DirectV5RouteRecoveryExchange.Failure.abandonmentUnavailable
+            }
+            pending = reserved
+        } else if let invitationWire {
+            guard DirectV5MessagingActivationState.RecoveryReservation.validWire(invitationWire) else {
+                throw DirectV5RouteRecovery.Failure.invalidAbandonment
+            }
+            let digest = Data(SHA384.hash(data: invitationWire))
+            if let abandoned = entry.abandonedRecoveries.first(where: { $0.invitationDigest == digest }) {
+                guard let wire = abandoned.localProof else {
+                    throw DirectV5RouteRecoveryExchange.Failure.abandonmentUnavailable
+                }
+                return wire
+            }
+            let peer: DirectV5Bootstrap.Role = session.role == .initiator ? .responder : .initiator
+            let invitation = try DirectV5RouteRecovery.openExpiredInvitation(
+                invitationWire, session: session, expected: entry.recoveryContext(relay: endpoint),
+                expectedSender: peer, at: now, allowInsecureLoopback: allowInsecureLoopback
+            )
+            // This endpoint never reserved the expired invitation. Its signed
+            // predecessor context still binds the new tombstone to this session.
+            pending = .init(invitation: invitation, localCheckpoint: nil)
+            guard Self.usedRouteIDs(in: current).isDisjoint(with: pending.freshRouteIDs) else {
+                throw DirectV5RouteRecovery.Failure.invalidAbandonment
+            }
+        } else {
+            guard entry.hasAbandonedRecoveryPendingRetry, let wire = entry.abandonedRecoveries.last?.localProof else {
+                throw DirectV5RouteRecoveryExchange.Failure.abandonmentUnavailable
+            }
+            return wire
+        }
+        let proof = try DirectV5RouteRecovery.createAbandonment(session: session, invitationDigest: pending.invitationDigest)
+        try recordDirectV5RecoveryAbandonment(pending, localProof: proof.wire, in: current, at: index)
+        return proof.wire
+    }
+
+    func exportDirectV5RouteRecoveryAbandonment(relationshipID: UUID, endpoint: RelayEndpoint) throws -> Data {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        try Self.requireDirectV5AbandonmentEndpoint(endpoint, for: entry)
+        guard let wire = entry.abandonedRecoveries.last(where: { $0.localProof != nil })?.localProof else {
+            throw DirectV5RouteRecoveryExchange.Failure.abandonmentUnavailable
+        }
+        return wire
+    }
+
+    func acceptDirectV5RouteRecoveryAbandonment(
+        _ wire: Data, relationshipID: UUID, endpoint: RelayEndpoint, at now: Date = Date()
+    ) throws {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        try Self.requireDirectV5AbandonmentEndpoint(endpoint, for: entry)
+        let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+        let peer: DirectV5Bootstrap.Role = session.role == .initiator ? .responder : .initiator
+        let proof = try DirectV5RouteRecovery.openAbandonment(wire, session: session, expectedSender: peer)
+        if entry.abandonedRecoveries.contains(where: { $0.invitationDigest == proof.invitationDigest }) {
+            return
+        }
+        // Readiness and continuation both retain the peer's grant. Once either
+        // exists, this endpoint could have issued its Ready for the original pair.
+        guard let pending = entry.recovery, pending.invitationDigest == proof.invitationDigest,
+              now.timeIntervalSince1970 >= Double(pending.expiresAt), pending.readiness == nil,
+              pending.continuation == nil, try entry.recoveryContext(relay: endpoint) == pending.context else {
+            throw DirectV5RouteRecovery.Failure.invalidAbandonment
+        }
+        try recordDirectV5RecoveryAbandonment(pending, localProof: nil, in: current, at: index)
+    }
+
+    private static func requireDirectV5AbandonmentEndpoint(
+        _ endpoint: RelayEndpoint, for entry: DirectV5MessagingActivationState.Entry
+    ) throws {
+        guard let routing = entry.routing, routing.localReceiveRoute.relay == endpoint, routing.peerSendRoute.relay == endpoint else {
+            throw DirectV5RouteRecovery.Failure.invalidAbandonment
+        }
+    }
+
+    private static func usedRouteIDs(in current: ClientState) -> Set<OpaqueReceiveRouteIDV2> {
+        Set(current.directV5MessagingState.sessions.flatMap(\.usedRouteIDs)).union(Self.legacyOpaqueRouteIDs(in: current))
+    }
+
+    private func recordDirectV5RecoveryAbandonment(
+        _ pending: DirectV5MessagingActivationState.RecoveryReservation, localProof: Data?, in current: ClientState, at index: Int
+    ) throws {
+        var entry = current.directV5MessagingState.sessions[index]
+        guard entry.abandonedRecoveries.count < DirectV5MessagingActivationState.Entry.maximumAbandonedRecoveries else {
+            throw DirectV5Delivery.Failure.capacityExceeded
+        }
+        entry.abandonedRecoveries.append(.init(reservation: pending, localProof: localProof))
+        entry.recovery = nil
+        var candidate = current
+        candidate.directV5MessagingState.replaceDeliveryEntry(entry, at: index)
+        try saveAnchoredState(candidate, replacing: current)
+    }
+
+    func directV5RecoveryContinuationMaterial(
+        relationshipID: UUID, endpoint: RelayEndpoint, at now: Date = Date(), completedOnly: Bool = false
+    ) throws -> DirectV5MessagingActivationState.ContinuationMaterial {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+        if !completedOnly, let pending = entry.recovery {
+            guard pending.context.relay == endpoint, now.timeIntervalSince1970 >= Double(pending.expiresAt),
+                  try entry.recoveryContext(relay: endpoint) == pending.context,
+                  let grant = pending.localGrant else {
+                throw DirectV5RouteRecovery.Failure.invalidInvitation
+            }
+            let continuation = pending.continuation
+            let readiness = pending.readiness
+            return .init(
+                session: session, context: pending.context, invitationWire: pending.invitationWire,
+                invitationDigest: pending.invitationDigest, invitationSender: pending.invitationSender, expiresAt: pending.expiresAt,
+                localGrantWire: grant.wire, initiatorGrantWire: continuation?.initiatorGrantWire ?? readiness?.initiatorGrantWire,
+                responderGrantWire: continuation?.responderGrantWire ?? readiness?.responderGrantWire,
+                localReadyWire: continuation?.localReadyWire ?? readiness?.localReadyWire,
+                peerReadyWire: continuation?.peerReadyWire ?? readiness?.peerReadyWire,
+                localReadyReceiptWire: continuation?.localReadyReceiptWire, isInstalled: false
+            )
+        }
+        guard let completed = entry.completedRecovery, let proof = completed.continuationProof,
+              completed.context.relay == endpoint, now.timeIntervalSince1970 >= Double(proof.invitationExpiresAt) else {
+            throw DirectV5RouteRecovery.Failure.invalidInvitation
+        }
+        return .init(
+            session: session, context: completed.context, invitationWire: proof.invitationWire,
+            invitationDigest: completed.invitationDigest, invitationSender: proof.invitationSender, expiresAt: proof.invitationExpiresAt,
+            localGrantWire: session.role == .initiator ? proof.initiatorGrantWire : proof.responderGrantWire,
+            initiatorGrantWire: proof.initiatorGrantWire, responderGrantWire: proof.responderGrantWire,
+            localReadyWire: completed.localReadyWire, peerReadyWire: completed.peerReadyWire,
+            localReadyReceiptWire: proof.localReadyReceiptWire, isInstalled: true
+        )
+    }
+
+    func reserveDirectV5RouteRecovery(
+        _ invitation: DirectV5RouteRecovery.Invitation, relationshipID: UUID, at now: Date = Date()
+    ) throws -> DirectV5MessagingActivationState.RecoveryReservation {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        var entry = current.directV5MessagingState.sessions[index]
+        let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+        guard invitation.binding == session.recoveryBinding, now.timeIntervalSince1970 >= Double(invitation.issuedAt),
+              now.timeIntervalSince1970 < Double(invitation.expiresAt),
+              invitation.context == (try entry.recoveryContext(relay: invitation.context.relay)),
+              !entry.abandonedRecoveries.contains(where: { $0.invitationDigest == invitation.digest }) else {
+            throw DirectV5RouteRecovery.Failure.invalidContext
+        }
+        if let reserved = entry.recovery {
+            guard reserved.invitationWire == invitation.wire else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            return reserved
+        }
+        switch invitation.cause {
+        case nil:
+            guard entry.bothRoutesHaveExpired(at: now) else { throw DirectV5RouteRecovery.Failure.invalidContext }
+        case .retentionLoss:
+            guard invitation.sender != session.role || entry.hasRetentionLoss else {
+                throw DirectV5RouteRecovery.Failure.invalidContext
+            }
+        }
+        let checkpoint = entry.delivery?.receipts.latestInbound
+        guard entry.snapshot.receiveCounter == (checkpoint.map { $0.counter + 1 } ?? 0) else {
+            throw DirectV5Delivery.Failure.missingRecoveryEnvelope
+        }
+        let reservation = DirectV5MessagingActivationState.RecoveryReservation(invitation: invitation, localCheckpoint: checkpoint)
+        guard Self.usedRouteIDs(in: current).isDisjoint(with: reservation.freshRouteIDs) else {
+            throw DirectV5RouteRecovery.Failure.invalidContext
+        }
+        entry.recovery = reservation
+        var candidate = current
+        candidate.directV5MessagingState.replaceDeliveryEntry(entry, at: index)
+        try saveAnchoredState(candidate, replacing: current)
+        return reservation
+    }
+
+    func recordDirectV5RecoveryRegistration(
+        _ request: RegisterRendezvousTransportV2Request, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            guard request == (try invitation.carrier(for: entry.snapshot.role, at: now).registrationRequest) else {
+                throw DirectV5RouteRecovery.Failure.invalidContext
+            }
+            var reserved = reservation
+            reserved.carrierRegistered = true
+            entry.recovery = reserved
+        }
+    }
+
+    func prepareDirectV5RecoveryProvisioning(
+        invitation: DirectV5RouteRecovery.Invitation, relationshipID: UUID, at now: Date = Date()
+    ) throws -> DirectV5RelayRouteExchange.PreparedRoute {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            guard reservation.carrierRegistered else { throw DirectV5Delivery.Failure.staleOperation }
+            if let provisioning = reservation.provisioning { return provisioning }
+            let prepared = try DirectV5RelayRouteExchange.prepareRoute(
+                routeID: invitation.routeID(for: entry.snapshot.role),
+                issuedAt: Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+            )
+            var reserved = reservation
+            reserved.provisioning = prepared
+            entry.recovery = reserved
+            return prepared
+        }
+    }
+
+    func stageDirectV5RecoveryRoute(
+        _ localRoute: LocalOpaqueReceiveRouteV2, grant: DirectV5RouteRecovery.Grant,
+        append: AppendRendezvousTransportV2Request, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            let role = entry.snapshot.role
+            guard let provisioning = reservation.provisioning,
+                  localRoute == (try DirectV5RelayRouteExchange.acceptCreatedRoute(
+                      localRoute.route, prepared: provisioning, relay: invitation.context.relay
+                  )),
+                  grant.binding == invitation.binding, grant.sender == role, grant.invitationDigest == invitation.digest,
+                  grant.checkpoint == reservation.localCheckpoint,
+                  grant.route == (try DirectV5RelayRouteExchange.sendGrant(for: localRoute)) else {
+                throw DirectV5RouteRecovery.Failure.invalidGrant
+            }
+            let carrier = try invitation.carrier(for: role, at: now)
+            try carrier.validateRecoveryAppend(append, wire: grant.wire, stage: role == .initiator ? .initiatorRecoveryGrant : .responderRecoveryGrant)
+            if let staged = reservation.localGrant {
+                guard staged.localRoute == localRoute, staged.wire == grant.wire, staged.append == append else {
+                    throw DirectV5Delivery.Failure.staleOperation
+                }
+                return
+            }
+            var reserved = reservation
+            reserved.localGrant = .init(localRoute: localRoute, wire: grant.wire, append: append)
+            entry.recovery = reserved
+        }
+    }
+
+    func recordDirectV5RecoveryGrantPublication(
+        _ append: AppendRendezvousTransportV2Request, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            guard var grant = reservation.localGrant, grant.append == append else { throw DirectV5Delivery.Failure.staleOperation }
+            grant.published = true
+            var reserved = reservation
+            reserved.localGrant = grant
+            entry.recovery = reserved
+        }
+    }
+
+    func stageDirectV5RecoveryReadiness(
+        pair: DirectV5RouteRecovery.Pair, localReady: DirectV5RouteRecovery.Ready,
+        append: AppendRendezvousTransportV2Request, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            let role = entry.snapshot.role
+            let peer = role == .initiator ? pair.responder : pair.initiator
+            guard reservation.localGrant?.published == true else { throw DirectV5RouteRecovery.Failure.invalidGrant }
+            _ = try Self.replacementRouting(entry: entry, reservation: reservation, pair: pair, invitation: invitation, at: now)
+            _ = try (entry.delivery ?? DirectV5DeliveryState()).applyingRecoveryCheckpoint(peer.checkpoint)
+            guard localReady.binding == invitation.binding, localReady.sender == role,
+                  localReady.invitationDigest == invitation.digest, localReady.pairDigest == pair.digest else {
+                throw DirectV5RouteRecovery.Failure.invalidReady
+            }
+            let carrier = try invitation.carrier(for: role, at: now)
+            try carrier.validateRecoveryAppend(append, wire: localReady.wire, stage: role == .initiator ? .initiatorRecoveryReady : .responderRecoveryReady)
+            if let staged = reservation.readiness {
+                guard staged.pairDigest == pair.digest, staged.initiatorGrantWire == pair.initiator.wire,
+                      staged.responderGrantWire == pair.responder.wire, staged.localReadyWire == localReady.wire,
+                      staged.append == append else { throw DirectV5Delivery.Failure.staleOperation }
+                return
+            }
+            var reserved = reservation
+            reserved.readiness = .init(
+                pairDigest: pair.digest, initiatorGrantWire: pair.initiator.wire, responderGrantWire: pair.responder.wire,
+                localReadyWire: localReady.wire, append: append
+            )
+            entry.recovery = reserved
+        }
+    }
+
+    func recordDirectV5RecoveryReadyPublication(
+        _ append: AppendRendezvousTransportV2Request, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws {
+        try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            guard var readiness = reservation.readiness, readiness.append == append else { throw DirectV5Delivery.Failure.staleOperation }
+            readiness.published = true
+            var reserved = reservation
+            reserved.readiness = readiness
+            entry.recovery = reserved
+        }
+    }
+
+    func installDirectV5RecoveredRouting(
+        peerReady: DirectV5RouteRecovery.Ready, pair: DirectV5RouteRecovery.Pair,
+        invitation: DirectV5RouteRecovery.Invitation, relationshipID: UUID, at now: Date = Date()
+    ) throws -> Bool {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        if let completed = entry.completedRecovery, completed.invitationDigest == invitation.digest {
+            guard completed.pairDigest == pair.digest, completed.peerReadyWire == peerReady.wire else {
+                throw DirectV5RouteRecovery.Failure.invalidReady
+            }
+            return true
+        }
+        return try updateDirectV5Recovery(invitation, relationshipID: relationshipID, at: now) { entry, reservation in
+            guard var readiness = reservation.readiness,
+                  readiness.pairDigest == pair.digest, readiness.initiatorGrantWire == pair.initiator.wire,
+                  readiness.responderGrantWire == pair.responder.wire,
+                  peerReady.binding == invitation.binding, peerReady.sender != entry.snapshot.role,
+                  peerReady.invitationDigest == invitation.digest, peerReady.pairDigest == pair.digest,
+                  readiness.peerReadyWire.map({ $0 == peerReady.wire }) != false else {
+                throw DirectV5RouteRecovery.Failure.invalidReady
+            }
+            let routing = try Self.replacementRouting(entry: entry, reservation: reservation, pair: pair, invitation: invitation, at: now)
+            if !readiness.published {
+                readiness.peerReadyWire = peerReady.wire
+                var reserved = reservation
+                reserved.readiness = readiness
+                entry.recovery = reserved
+                return false
+            }
+            try Self.installRecovery(
+                in: &entry, routing: routing, invitation: invitation, pair: pair, localReadyWire: readiness.localReadyWire,
+                peerReadyWire: peerReady.wire, localReceiptWire: nil, peerReceiptWire: nil, at: now
+            )
+            return true
+        }
+    }
+
+    func stageDirectV5RecoveryContinuation(
+        pair: DirectV5RouteRecovery.Pair, localReady: DirectV5RouteRecovery.Ready,
+        peerReady: DirectV5RouteRecovery.Ready?, localReceipt: DirectV5RouteRecovery.ReadyReceipt?,
+        peerReceipt: DirectV5RouteRecovery.ReadyReceipt?, invitation: DirectV5RouteRecovery.Invitation,
+        relationshipID: UUID, at now: Date = Date()
+    ) throws -> DirectV5RouteRecoveryExchange.Progress {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let original = current.directV5MessagingState.sessions[index]
+        var entry = original
+        let local = entry.snapshot.role
+        let peer: DirectV5Bootstrap.Role = local == .initiator ? .responder : .initiator
+        let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+        let reservation = entry.recovery.flatMap { $0.invitationDigest == invitation.digest ? $0 : nil }
+        let expiredPair = reservation?.continuation?.observedExpiredPair == true
+            || (pair.initiator.route.expiresAt <= now && pair.responder.route.expiresAt <= now)
+        guard now.timeIntervalSince1970 >= Double(invitation.expiresAt), invitation.binding == session.recoveryBinding,
+              pair.binding == invitation.binding, pair.invitationDigest == invitation.digest,
+              expiredPair || (pair.initiator.route.isUsable(at: now) && pair.responder.route.isUsable(at: now)),
+              Self.matchesRecoveryReady(localReady, role: local, pair: pair),
+              peerReady.map({ Self.matchesRecoveryReady($0, role: peer, pair: pair) }) != false else {
+            throw DirectV5RouteRecovery.Failure.invalidReady
+        }
+
+        let progress: DirectV5RouteRecoveryExchange.Progress
+        if var reservation {
+            guard reservation.invitationWire == invitation.wire, reservation.context == invitation.context else {
+                throw DirectV5RouteRecovery.Failure.invalidInvitation
+            }
+            let routing = try Self.replacementRouting(
+                entry: entry, reservation: reservation, pair: pair, invitation: invitation, at: now, expiredPair: expiredPair
+            )
+            _ = try (entry.delivery ?? DirectV5DeliveryState()).applyingRecoveryCheckpoint(pair.grant(for: peer).checkpoint)
+            let stage = reservation.readiness
+            var continuation = reservation.continuation ?? .init(
+                pairDigest: pair.digest, initiatorGrantWire: pair.initiator.wire, responderGrantWire: pair.responder.wire,
+                localReadyWire: localReady.wire, peerReadyWire: stage?.peerReadyWire
+            )
+            guard continuation.pairDigest == pair.digest, continuation.initiatorGrantWire == pair.initiator.wire,
+                  continuation.responderGrantWire == pair.responder.wire, continuation.localReadyWire == localReady.wire,
+                  stage.map({ $0.pairDigest == pair.digest && $0.initiatorGrantWire == pair.initiator.wire
+                      && $0.responderGrantWire == pair.responder.wire && $0.localReadyWire == localReady.wire }) != false else {
+                throw DirectV5RouteRecovery.Failure.invalidReady
+            }
+            continuation.peerReadyWire = try Self.mergeRecoveryWire(peerReady?.wire, anchored: continuation.peerReadyWire)
+            continuation.localReadyReceiptWire = try Self.acceptRecoveryReadyReceipt(
+                localReceipt, anchored: continuation.localReadyReceiptWire, role: local,
+                expectedReadyWire: continuation.peerReadyWire, pair: pair
+            )
+            continuation.peerReadyReceiptWire = try Self.acceptRecoveryReadyReceipt(
+                peerReceipt, anchored: continuation.peerReadyReceiptWire, role: peer,
+                expectedReadyWire: localReady.wire, pair: pair
+            )
+            if expiredPair { continuation.observedExpiredPair = true }
+            if let peerWire = continuation.peerReadyWire, let ownReceipt = continuation.localReadyReceiptWire,
+               let peerReceipt = continuation.peerReadyReceiptWire {
+                try Self.installRecovery(
+                    in: &entry, routing: routing, invitation: invitation, pair: pair, localReadyWire: localReady.wire,
+                    peerReadyWire: peerWire, localReceiptWire: ownReceipt, peerReceiptWire: peerReceipt, at: now,
+                    replacementRequired: expiredPair
+                )
+                progress = expiredPair ? .replacementRequired : .installed
+            } else {
+                reservation.continuation = continuation
+                entry.recovery = reservation
+                progress = .advanced
+            }
+        } else {
+            guard var completed = entry.completedRecovery, var proof = completed.continuationProof,
+                  proof.invitationWire == invitation.wire, completed.context == invitation.context,
+                  completed.invitationDigest == invitation.digest, completed.pairDigest == pair.digest,
+                  proof.initiatorGrantWire == pair.initiator.wire, proof.responderGrantWire == pair.responder.wire,
+                  completed.localReadyWire == localReady.wire,
+                  peerReady.map({ $0.wire == completed.peerReadyWire }) != false else {
+                throw DirectV5RouteRecovery.Failure.invalidReady
+            }
+            proof.localReadyReceiptWire = try Self.acceptRecoveryReadyReceipt(
+                localReceipt, anchored: proof.localReadyReceiptWire, role: local, expectedReadyWire: completed.peerReadyWire, pair: pair
+            )
+            if proof.localReadyReceiptWire != nil {
+                proof.peerReadyReceiptWire = try Self.acceptRecoveryReadyReceipt(
+                    peerReceipt, anchored: proof.peerReadyReceiptWire, role: peer, expectedReadyWire: localReady.wire, pair: pair
+                )
+            }
+            completed.continuationProof = proof
+            entry.completedRecovery = completed
+            progress = entry.replacementRequired ? .replacementRequired : .installed
+        }
+
+        if entry != original {
+            var candidate = current
+            candidate.directV5MessagingState.replaceDeliveryEntry(entry, at: index)
+            try saveAnchoredState(candidate, replacing: current)
+        }
+        return progress
+    }
+
+    private static func matchesRecoveryReady(
+        _ ready: DirectV5RouteRecovery.Ready, role: DirectV5Bootstrap.Role, pair: DirectV5RouteRecovery.Pair
+    ) -> Bool {
+        ready.binding == pair.binding && ready.sender == role && ready.invitationDigest == pair.invitationDigest && ready.pairDigest == pair.digest
+    }
+
+    private static func mergeRecoveryWire(_ wire: Data?, anchored: Data?) throws -> Data? {
+        if let wire, let anchored, wire != anchored { throw DirectV5RouteRecovery.Failure.invalidReady }
+        return wire ?? anchored
+    }
+
+    private static func acceptRecoveryReadyReceipt(
+        _ receipt: DirectV5RouteRecovery.ReadyReceipt?, anchored: Data?, role: DirectV5Bootstrap.Role,
+        expectedReadyWire: Data?, pair: DirectV5RouteRecovery.Pair
+    ) throws -> Data? {
+        guard let receipt else { return anchored }
+        guard let expectedReadyWire, receipt.binding == pair.binding, receipt.sender == role,
+              receipt.invitationDigest == pair.invitationDigest, receipt.pairDigest == pair.digest,
+              receipt.readyDigest == Data(SHA384.hash(data: expectedReadyWire)) else {
+            throw DirectV5RouteRecovery.Failure.invalidReady
+        }
+        return try mergeRecoveryWire(receipt.wire, anchored: anchored)
+    }
+
+    private static func installRecovery(
+        in entry: inout DirectV5MessagingActivationState.Entry, routing: DirectV5MessagingActivationState.Routing,
+        invitation: DirectV5RouteRecovery.Invitation, pair: DirectV5RouteRecovery.Pair, localReadyWire: Data,
+        peerReadyWire: Data, localReceiptWire: Data?, peerReceiptWire: Data?, at now: Date,
+        replacementRequired: Bool = false
+    ) throws {
+        var delivery = entry.delivery ?? DirectV5DeliveryState()
+        let peer = entry.snapshot.role == .initiator ? pair.responder : pair.initiator
+        try delivery.installRecoveredRoute(
+            routing, peerCheckpoint: peer.checkpoint, snapshot: entry.snapshot,
+            authorizedAt: Date(timeIntervalSince1970: floor(now.timeIntervalSince1970)), replacementRequired: replacementRequired
+        )
+        let retired = (entry.completedRecovery?.retiredRouteIDs ?? [])
+            + [invitation.context.initiatorPreviousRouteID, invitation.context.responderPreviousRouteID]
+        entry.completedRecovery = .init(
+            context: invitation.context, invitationDigest: invitation.digest, pairDigest: pair.digest,
+            localReadyWire: localReadyWire, peerReadyWire: peerReadyWire, retiredRouteIDs: retired,
+            continuationProof: .init(
+                invitationWire: invitation.wire, invitationSender: invitation.sender, invitationExpiresAt: invitation.expiresAt,
+                initiatorGrantWire: pair.initiator.wire, responderGrantWire: pair.responder.wire,
+                localReadyReceiptWire: localReceiptWire, peerReadyReceiptWire: peerReceiptWire
+            ), requiresReplacement: replacementRequired ? true : nil
+        )
+        entry.recovery = nil
+        entry.routing = routing
+        entry.leaseMaintenance = nil
+        entry.delivery = delivery
+    }
+
+    private func directV5RecoveryIndex(in current: ClientState, relationshipID: UUID) throws -> Int {
+        try Task.checkCancellation()
+        guard !writesSuspended, !encryptionMaterialDestroyed,
+              let index = current.directV5MessagingState.sessions.firstIndex(where: {
+                  $0.snapshot.relationshipId == relationshipID && $0.status == .active && $0.ownerPersonaID == current.activePersonaID
+                      && $0.routing != nil
+              }) else { throw DirectV5Delivery.Failure.sessionUnavailable }
+        return index
+    }
+
+    private func updateDirectV5Recovery<Result>(
+        _ invitation: DirectV5RouteRecovery.Invitation, relationshipID: UUID, at now: Date,
+        _ update: (inout DirectV5MessagingActivationState.Entry, DirectV5MessagingActivationState.RecoveryReservation) throws -> Result
+    ) throws -> Result {
+        let current = try loadDirectV5BootstrapState()
+        let index = try directV5RecoveryIndex(in: current, relationshipID: relationshipID)
+        let entry = current.directV5MessagingState.sessions[index]
+        guard let reserved = entry.recovery, reserved.continuation == nil, reserved.invitationWire == invitation.wire,
+              try entry.recoveryContext(relay: invitation.context.relay) == reserved.context,
+              now.timeIntervalSince1970 >= Double(invitation.issuedAt), now.timeIntervalSince1970 < Double(reserved.expiresAt) else {
+            throw DirectV5RouteRecovery.Failure.invalidInvitation
+        }
+        var updated = entry
+        let result = try update(&updated, reserved)
+        if updated != entry {
+            var candidate = current
+            candidate.directV5MessagingState.replaceDeliveryEntry(updated, at: index)
+            try saveAnchoredState(candidate, replacing: current)
+        }
+        return result
+    }
+
+    private static func replacementRouting(
+        entry: DirectV5MessagingActivationState.Entry, reservation: DirectV5MessagingActivationState.RecoveryReservation,
+        pair: DirectV5RouteRecovery.Pair, invitation: DirectV5RouteRecovery.Invitation, at now: Date, expiredPair: Bool = false
+    ) throws -> DirectV5MessagingActivationState.Routing {
+        let role = entry.snapshot.role
+        let peer = role == .initiator ? pair.responder : pair.initiator
+        guard let previous = entry.routing, let local = reservation.localGrant,
+              try entry.recoveryContext(relay: invitation.context.relay) == reservation.context,
+              pair.binding == invitation.binding, pair.invitationDigest == invitation.digest,
+              pair.grant(for: role).wire == local.wire else { throw DirectV5RouteRecovery.Failure.invalidGrant }
+        let routing = DirectV5MessagingActivationState.Routing(localReceiveRoute: local.localRoute, peerSendRoute: peer.route)
+        let priorRouteIDs = (entry.completedRecovery?.retiredRouteIDs ?? []) + entry.abandonedRecoveries.flatMap(\.freshRouteIDs)
+        let priorCredentials = Set(routeCredentials(previous) + priorRouteIDs.map(\.rawValue))
+        let localLease = routing.localReceiveRoute.route.lease
+        let validTime = expiredPair || (localLease.isActive(at: now) && routing.peerSendRoute.isUsable(at: now))
+        guard routing.isStructurallyValid, routing.isInitial, validTime,
+              priorCredentials.isDisjoint(with: routeCredentials(routing)) else {
+            throw DirectV5RouteRecovery.Failure.invalidGrant
+        }
+        return routing
+    }
+
+    private static func routeCredentials(_ routing: DirectV5MessagingActivationState.Routing) -> [Data] {
+        let local = routing.localReceiveRoute
+        let capabilities = local.clientCapabilities
+        let peer = routing.peerSendRoute
+        return [
+            local.route.routeID.rawValue, capabilities.sendCapability.rawValue, capabilities.readCredential.rawValue,
+            capabilities.renewCapability.rawValue, capabilities.teardownCapability.rawValue, local.payloadKey.rawValue,
+            peer.routeID.rawValue, peer.sendCapability.rawValue, peer.payloadKey.rawValue
+        ]
+    }
+
+    func directV5DeliveryEntry(
+        relationshipID: UUID, endpoint: RelayEndpoint, requires: DirectV5LiveRouteRequirement = .send, at now: Date = Date()
+    ) throws -> DirectV5MessagingActivationState.Entry {
+        let current = try loadDirectV5BootstrapState()
+        return current.directV5MessagingState.sessions[
+            try directV5DeliveryIndex(
+                in: current, relationshipID: relationshipID, endpoint: endpoint,
+                at: now, requires: requires
+            )
+        ]
+    }
+
+    func enqueueDirectV5Delivery(
+        _ plaintext: Data, transactionID: UUID, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> DirectV5Delivery.Outbound {
+        guard !plaintext.isEmpty, plaintext.count <= DirectV5MessageSession.maximumPlaintextBytes else {
+            throw DirectV5MessageSession.Failure.invalidPayload
+        }
+        let digest = Data(SHA384.hash(data: plaintext))
+        return try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, routing, now in
+            var delivery = entry.delivery ?? DirectV5DeliveryState()
+            if let sent = delivery.sent.first(where: { $0.transactionID == transactionID }) {
+                guard sent.attachmentExpiresAt == nil, sent.plaintextDigest == digest else {
+                    throw DirectV5Delivery.Failure.conflictingTransaction
+                }
+                return DirectV5Delivery.Outbound(sent, isPublished: true)
+            }
+            guard delivery.routeReplay == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            if let pending = delivery.pending {
+                guard pending.transaction.transactionID == transactionID else { throw DirectV5Delivery.Failure.sendPending }
+                guard pending.transaction.attachmentExpiresAt == nil, pending.transaction.plaintextDigest == digest else {
+                    throw DirectV5Delivery.Failure.conflictingTransaction
+                }
+                return DirectV5Delivery.Outbound(pending.transaction, isPublished: false)
+            }
+            if let upload = delivery.attachmentUpload {
+                throw upload.transactionID == transactionID
+                    ? DirectV5Delivery.Failure.conflictingTransaction : DirectV5Delivery.Failure.sendPending
+            }
+            guard delivery.sent.count < DirectV5DeliveryState.maximumSentTransactions,
+                  delivery.receipts.unconfirmed.count < DirectV5DeliveryState.maximumUnconfirmedEnvelopes else {
+                throw DirectV5Delivery.Failure.capacityExceeded
+            }
+            let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+            let sealed = try session.seal(plaintext)
+            let transaction = DirectV5DeliveryState.Sent(
+                transactionID: transactionID, counter: session.sendCounter, plaintextDigest: digest,
+                envelopeDigest: Data(SHA384.hash(data: sealed.wire))
+            )
+            let envelope = DirectV5DeliveryState.RetainedEnvelope(counter: transaction.counter, wire: sealed.wire)
+            let packets = try DirectV5DeliveryState.packetize(
+                envelope, transaction: transaction, snapshot: entry.snapshot, route: routing.peerSendRoute, authorizedAt: now
+            )
+            delivery.pending = DirectV5DeliveryState.Pending(transaction: transaction, packets: packets)
+            delivery.receipts.unconfirmed.append(envelope)
+            entry.delivery = delivery
+            sealed.state.copyDeliveryProgress(into: &entry.snapshot)
+            return DirectV5Delivery.Outbound(transaction, isPublished: false)
+        }
+    }
+
+    func stageDirectV5AttachmentUpload(
+        _ bytes: Data, mimeType: String, ttlSeconds: Int, transactionID: UUID, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> DirectV5Delivery.AttachmentUploadStart {
+        guard (1...DirectV5Attachment.maximumBytes).contains(bytes.count), mimeType.utf8.count <= 128 else {
+            throw DirectV5Attachment.Failure.invalidDescriptor
+        }
+        let digest = try DirectV5AttachmentUpload.transactionDigest(bytes: bytes, mimeType: mimeType, ttlSeconds: ttlSeconds)
+        return try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, _, _ in
+            var delivery = entry.delivery ?? DirectV5DeliveryState()
+            if let existing = try delivery.preparedAttachment(transactionID: transactionID, digest: digest) {
+                return .prepared(existing)
+            }
+            guard delivery.routeReplay == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            guard delivery.pending == nil else { throw DirectV5Delivery.Failure.sendPending }
+            if let upload = delivery.attachmentUpload {
+                guard upload.transactionID == transactionID else { throw DirectV5Delivery.Failure.sendPending }
+                guard try upload.transactionDigest() == digest else { throw DirectV5Delivery.Failure.conflictingTransaction }
+                return .upload(.init(transactionID: transactionID, digest: digest, blobID: upload.descriptor.metadata.id))
+            }
+            guard delivery.sent.count < DirectV5DeliveryState.maximumSentTransactions,
+                  delivery.receipts.unconfirmed.count < DirectV5DeliveryState.maximumUnconfirmedEnvelopes else {
+                throw DirectV5Delivery.Failure.capacityExceeded
+            }
+            let upload = try DirectV5AttachmentUpload(
+                transactionID: transactionID, bytes: bytes, mimeType: mimeType, ttlSeconds: ttlSeconds,
+                binding: entry.snapshot.attachmentBinding(sender: entry.snapshot.role)
+            )
+            delivery.attachmentUpload = upload
+            entry.delivery = delivery
+            return .upload(.init(transactionID: transactionID, digest: digest, blobID: upload.descriptor.metadata.id))
+        }
+    }
+
+    func resumeDirectV5AttachmentUpload(
+        transactionID: UUID, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> DirectV5Delivery.AttachmentUploadStart {
+        let entry = try directV5DeliveryEntry(relationshipID: relationshipID, endpoint: endpoint)
+        guard let delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+        if let upload = delivery.attachmentUpload, upload.transactionID == transactionID {
+            return .upload(.init(
+                transactionID: transactionID, digest: try upload.transactionDigest(), blobID: upload.descriptor.metadata.id
+            ))
+        }
+        let transaction = delivery.sent.first { $0.transactionID == transactionID }
+            ?? delivery.pending.map(\.transaction).flatMap { $0.transactionID == transactionID ? $0 : nil }
+        guard let transaction, let result = try delivery.preparedAttachment(
+            transactionID: transactionID, digest: transaction.plaintextDigest
+        ) else { throw DirectV5Delivery.Failure.staleOperation }
+        return .prepared(result)
+    }
+
+    func nextDirectV5AttachmentUploadStep(
+        _ attempt: DirectV5Delivery.AttachmentUploadAttempt, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> DirectV5Delivery.AttachmentUploadStep {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, routing, now in
+            guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+            if let existing = try delivery.preparedAttachment(
+                transactionID: attempt.transactionID, digest: attempt.digest, expectedBlobID: attempt.blobID
+            ) {
+                return .prepared(existing)
+            }
+            guard delivery.routeReplay == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            guard let upload = delivery.attachmentUpload, upload.transactionID == attempt.transactionID,
+                  upload.descriptor.metadata.id == attempt.blobID,
+                  try upload.transactionDigest() == attempt.digest else { throw DirectV5Delivery.Failure.staleOperation }
+            let binding = entry.snapshot.attachmentBinding(sender: entry.snapshot.role)
+            if upload.expiresAt == nil {
+                return .request(.createMediaBlobV1(try upload.createRequest(binding: binding)))
+            }
+            if let request = try upload.nextUploadRequest(binding: binding, at: now) {
+                return .request(.uploadMediaBlobV1(request))
+            }
+            guard upload.isReady(at: now), let expiresAt = upload.expiresAt else {
+                throw DirectV5Delivery.Failure.staleOperation
+            }
+            let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+            let sealed = try session.sealAttachment(upload.descriptor)
+            let transaction = DirectV5DeliveryState.Sent(
+                transactionID: attempt.transactionID, counter: session.sendCounter, plaintextDigest: attempt.digest,
+                envelopeDigest: Data(SHA384.hash(data: sealed.wire)), attachmentID: attempt.blobID, attachmentExpiresAt: expiresAt
+            )
+            let envelope = DirectV5DeliveryState.RetainedEnvelope(counter: transaction.counter, wire: sealed.wire)
+            let packets = try DirectV5DeliveryState.packetize(
+                envelope, transaction: transaction, snapshot: entry.snapshot, route: routing.peerSendRoute, authorizedAt: now
+            )
+            delivery.pending = .init(transaction: transaction, packets: packets)
+            delivery.receipts.unconfirmed.append(envelope)
+            delivery.attachmentUpload = nil
+            entry.delivery = delivery
+            sealed.state.copyDeliveryProgress(into: &entry.snapshot)
+            return .prepared(.init(transaction, isPublished: false))
+        }
+    }
+
+    func recordDirectV5AttachmentUploadReceipt(
+        _ receipt: DirectV5Delivery.AttachmentUploadReceipt, attempt: DirectV5Delivery.AttachmentUploadAttempt,
+        relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, _, now in
+            guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+            if try delivery.preparedAttachment(
+                transactionID: attempt.transactionID, digest: attempt.digest, expectedBlobID: attempt.blobID
+            ) != nil { return }
+            guard var upload = delivery.attachmentUpload, upload.transactionID == attempt.transactionID,
+                  upload.descriptor.metadata.id == attempt.blobID,
+                  try upload.transactionDigest() == attempt.digest else { throw DirectV5Delivery.Failure.staleOperation }
+            switch receipt {
+            case .created(let created):
+                try upload.acceptCreate(created, binding: entry.snapshot.attachmentBinding(sender: entry.snapshot.role), at: now)
+            case .uploaded(let chunk):
+                try upload.acceptUpload(chunk, at: now)
+            }
+            delivery.attachmentUpload = upload
+            entry.delivery = delivery
+        }
+    }
+
+    func cancelDirectV5AttachmentUpload(transactionID: UUID, relationshipID: UUID, endpoint: RelayEndpoint) throws {
+        try updateDirectV5Delivery(
+            relationshipID: relationshipID, endpoint: endpoint, requires: .neither, allowsRecovery: true
+        ) { entry, _, _ in
+            guard var delivery = entry.delivery, delivery.attachmentUpload?.transactionID == transactionID else {
+                throw DirectV5Delivery.Failure.staleOperation
+            }
+            delivery.attachmentUpload = nil
+            entry.delivery = delivery
+        }
+    }
+
+    func prepareDirectV5Publication(
+        relationshipID: UUID, endpoint: RelayEndpoint, expectedTransactionID: UUID?
+    ) throws -> DirectV5MessagingActivationState.Entry {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, routing, now in
+            if let expectedTransactionID {
+                if entry.delivery?.sent.contains(where: { $0.transactionID == expectedTransactionID }) == true { return entry }
+                guard entry.delivery?.pending?.transaction.transactionID == expectedTransactionID else {
+                    throw DirectV5Delivery.Failure.staleOperation
+                }
+            }
+            guard entry.delivery?.routeReplay == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            if var delivery = entry.delivery, var pending = delivery.pending {
+                guard let packets = pending.packets else { throw DirectV5Delivery.Failure.staleOperation }
+                pending.packets = try packets.refreshingExpiredAuthorizations(
+                    sendCapability: routing.peerSendRoute.sendCapability, at: now
+                )
+                delivery.pending = pending
+                entry.delivery = delivery
+            }
+            return entry
+        }
+    }
+
+    func completeDirectV5Publication(
+        _ transaction: DirectV5DeliveryState.Sent, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> DirectV5Delivery.Outbound {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, _, _ in
+            guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+            if delivery.sent.contains(transaction) {
+                return DirectV5Delivery.Outbound(transaction, isPublished: true)
+            }
+            guard delivery.routeReplay == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            guard delivery.pending?.transaction == transaction else { throw DirectV5Delivery.Failure.staleOperation }
+            delivery.pending = nil
+            delivery.sent.append(transaction)
+            entry.delivery = delivery
+            return DirectV5Delivery.Outbound(transaction, isPublished: true)
+        }
+    }
+
+    func nextDirectV5ReplayPacket(relationshipID: UUID, endpoint: RelayEndpoint) throws -> DirectV5Delivery.ReplayPacket? {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint, requires: .neither) {
+            entry, routing, now in
+            guard var delivery = entry.delivery, delivery.routeReplay != nil else { return nil }
+            guard routing.peerSendRoute.isUsable(at: now) else { throw DirectV5Delivery.Failure.routeExpired }
+            let authorizedAt = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+            let packet = try delivery.stageNextReplayPacket(
+                snapshot: entry.snapshot, route: routing.peerSendRoute, authorizedAt: authorizedAt
+            )
+            entry.delivery = delivery
+            return packet
+        }
+    }
+
+    func acknowledgeDirectV5ReplayPacket(
+        _ packet: DirectV5Delivery.ReplayPacket, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint, requires: .neither) { entry, routing, _ in
+            guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+            try delivery.acknowledgeReplayPacket(packet, for: routing.peerSendRoute)
+            entry.delivery = delivery
+        }
+    }
+
+    func commitDirectV5ReceivePage(
+        _ batch: OpaqueRouteSyncResponseV2, after expectedRoute: LocalOpaqueReceiveRouteV2,
+        relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> [DirectV5Delivery.ReceivedMessage] {
+        let messages: [DirectV5Delivery.ReceivedMessage]? = try updateDirectV5Delivery(
+            relationshipID: relationshipID, endpoint: endpoint, requires: .receive
+        ) { entry, routing, now in
+            var routing = routing
+            var route = routing.localReceiveRoute
+            guard route == expectedRoute else { throw DirectV5Delivery.Failure.staleOperation }
+            guard route.gapState == nil else { throw DirectV5Delivery.Failure.routeGap }
+            var delivery = entry.delivery ?? DirectV5DeliveryState()
+            if let gap = try delivery.validatedGap(in: batch, relativeTo: route, detectedAt: now) {
+                try Self.recordDirectV5Gap(gap, in: routing, entry: &entry)
+                entry.delivery = delivery
+                return nil
+            }
+            guard !batch.packets.isEmpty else { return [] }
+            var session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+            var received: [DirectV5Delivery.ReceivedMessage] = []
+            for record in batch.packets {
+                let result = try delivery.consume(record, from: &route)
+                guard case .complete(let bundle) = result else { continue }
+                if DirectV5RouteLeaseControl.recognizes(bundle.payload) {
+                    let accepted = try DirectV5RouteLeaseControl.accept(
+                        bundle.payload, session: session, peerRoute: routing.peerSendRoute,
+                        lastControlDigest: routing.peerLeaseControlDigest
+                    )
+                    routing.peerSendRoute = accepted.route
+                    routing.peerLeaseControlDigest = accepted.digest
+                    continue
+                }
+                if DirectV5DeliveryReceipt.recognizes(bundle.payload) {
+                    let checkpoint = try DirectV5DeliveryReceipt.open(bundle.payload, session: session)
+                    try delivery.acceptPeerReceipt(checkpoint)
+                    continue
+                }
+                let wireDigest = Data(SHA384.hash(data: bundle.payload))
+                switch try session.openTypedInbound(bundle.payload) {
+                case .replay(let counter):
+                    if let retained = delivery.inbox.first(where: { $0.counter == counter }), retained.wireDigest != wireDigest {
+                        throw DirectV5Delivery.Failure.conflictingReplay
+                    }
+                case .message(let payload, let next):
+                    guard delivery.inbox.count < DirectV5DeliveryState.maximumInboxMessages else {
+                        throw DirectV5Delivery.Failure.capacityExceeded
+                    }
+                    let inbound: DirectV5DeliveryState.Inbound
+                    switch payload {
+                    case .application(let plaintext):
+                        inbound = .init(counter: session.receiveCounter, wireDigest: wireDigest, plaintext: plaintext)
+                    case .attachment(let descriptor):
+                        inbound = .init(
+                            counter: session.receiveCounter, wireDigest: wireDigest, plaintext: try descriptor.canonicalWire(), kind: .attachment
+                        )
+                    }
+                    delivery.inbox.append(inbound)
+                    delivery.receipts.latestInbound = .init(counter: inbound.counter, envelopeDigest: wireDigest)
+                    received.append(DirectV5Delivery.ReceivedMessage(inbound))
+                    session = next
+                }
+            }
+            route.committedCursor = batch.nextCursor
+            route.committedSequence = batch.nextSequence
+            route.committedRecordDigest = batch.nextRecordDigest
+            routing.localReceiveRoute = route
+            entry.routing = routing
+            entry.delivery = delivery
+            session.copyDeliveryProgress(into: &entry.snapshot)
+            return received
+        }
+        guard let messages else { throw DirectV5Delivery.Failure.routeGap }
+        return messages
+    }
+
+    func recordDirectV5RetentionLoss(
+        _ probe: OpaqueRouteSyncResponseV2, after expectedRoute: LocalOpaqueReceiveRouteV2,
+        relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> Bool {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint, requires: .receive) { entry, routing, now in
+            let route = routing.localReceiveRoute
+            guard route == expectedRoute else { throw DirectV5Delivery.Failure.staleOperation }
+            guard route.gapState == nil else { throw DirectV5Delivery.Failure.routeGap }
+            guard probe.isStructurallyValid, probe.startsAfterSequence == probe.retentionFloorSequence,
+                  probe.retentionFloorSequence > route.committedSequence else { return false }
+            let delivery = entry.delivery ?? DirectV5DeliveryState()
+            guard let gap = try delivery.validatedGap(in: probe, relativeTo: route, detectedAt: now),
+                  gap.reason == .retentionExpired else { return false }
+            try Self.recordDirectV5Gap(gap, in: routing, entry: &entry)
+            return true
+        }
+    }
+
+    private static func recordDirectV5Gap(
+        _ gap: OpaqueRouteGapStateV2, in routing: DirectV5MessagingActivationState.Routing,
+        entry: inout DirectV5MessagingActivationState.Entry
+    ) throws {
+        var routing = routing
+        routing.localReceiveRoute.gapState = gap
+        try routing.localReceiveRoute.updateReassembler { $0.discardPendingBundles() }
+        entry.routing = routing
+    }
+
+    func nextDirectV5ReceiptPacket(relationshipID: UUID, endpoint: RelayEndpoint) throws -> DirectV5Delivery.ReceiptPacket? {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint, requires: .neither) {
+            entry, routing, now in
+            guard var delivery = entry.delivery, let latest = delivery.receipts.latestInbound,
+                  delivery.receipts.publishedThrough != latest.counter else { return nil }
+            let route = routing.peerSendRoute
+            guard route.isUsable(at: now) else { throw DirectV5Delivery.Failure.routeExpired }
+            // Authorization dates are stored and carried at whole-second precision.
+            let authorizedAt = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+            var publication: DirectV5DeliveryState.ReceiptPublication
+            if let pending = delivery.receipts.publication {
+                publication = pending
+            } else {
+                let session = try DirectV5MessageSession.State(restoring: entry.snapshot, invitationDigest: entry.invitationDigest)
+                var wire = try DirectV5DeliveryReceipt.seal(latest, session: session)
+                defer { wire.secureWipe() }
+                let bundle = try OpaqueRouteSealedBundleV2.seal(
+                    wire, to: route, routeRevision: DirectV5DeliveryState.packetEpoch, authorizedAt: authorizedAt
+                )
+                publication = .init(counter: latest.counter, packets: bundle.packets)
+                guard publication.isStructurallyValid(for: route) else { throw DirectV5Delivery.Failure.capacityExceeded }
+            }
+            let index = publication.nextPacket
+            var packet = publication.packets[index]
+            if abs(now.timeIntervalSince(packet.authorization.authorizedAt)) > NoctweaveOpaqueRoutesV2.maximumAuthorizationClockSkew {
+                packet = try packet.refreshingAuthorization(sendCapability: route.sendCapability, authorizedAt: authorizedAt)
+                publication.packets[index] = packet
+            }
+            delivery.receipts.publication = publication
+            entry.delivery = delivery
+            return .init(counter: publication.counter, index: index, packet: packet, sendCapability: route.sendCapability)
+        }
+    }
+
+    func acknowledgeDirectV5ReceiptPacket(
+        _ published: DirectV5Delivery.ReceiptPacket, relationshipID: UUID, endpoint: RelayEndpoint
+    ) throws -> Bool {
+        try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint, requires: .neither) {
+            entry, _, _ in
+            guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
+            if let confirmed = delivery.receipts.publishedThrough, confirmed >= published.counter { return true }
+            guard var publication = delivery.receipts.publication, publication.counter == published.counter,
+                  publication.packets.indices.contains(published.index), published.index <= publication.nextPacket,
+                  publication.packets[published.index].packetID == published.packet.packetID,
+                  publication.packets[published.index].sealedFrame == published.packet.sealedFrame else {
+                throw DirectV5Delivery.Failure.staleOperation
+            }
+            guard published.index == publication.nextPacket else { return false }
+            publication.nextPacket += 1
+            let finished = publication.nextPacket == publication.packets.count
+            if finished { delivery.receipts.publishedThrough = publication.counter }
+            delivery.receipts.publication = finished ? nil : publication
+            entry.delivery = delivery
+            return finished
+        }
+    }
+
+    func acknowledgeDirectV5Inbox(through counter: UInt64, relationshipID: UUID, endpoint: RelayEndpoint) throws {
+        try updateDirectV5Delivery(
+            relationshipID: relationshipID, endpoint: endpoint, requires: .neither, allowsRecovery: true
+        ) { entry, _, _ in
+            guard counter < entry.snapshot.receiveCounter else { throw DirectV5Delivery.Failure.invalidCounter }
+            entry.delivery?.inbox.removeAll { $0.counter <= counter }
+        }
+    }
+
+    private func directV5DeliveryIndex(
+        in state: ClientState, relationshipID: UUID, endpoint: RelayEndpoint, at now: Date,
+        requires: DirectV5LiveRouteRequirement
+    ) throws -> Int {
+        try Task.checkCancellation()
+        guard !writesSuspended, !encryptionMaterialDestroyed,
+              let index = state.directV5MessagingState.sessions.firstIndex(where: {
+                  $0.snapshot.relationshipId == relationshipID && $0.status == .active && $0.ownerPersonaID == state.activePersonaID
+              }),
+              let routing = state.directV5MessagingState.sessions[index].routing else {
+            throw DirectV5Delivery.Failure.sessionUnavailable
+        }
+        guard endpoint == routing.peerSendRoute.relay, endpoint == routing.localReceiveRoute.relay else {
+            throw DirectV5Delivery.Failure.relayMismatch
+        }
+        switch requires {
+        case .send:
+            guard state.directV5MessagingState.sessions[index].recovery == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            guard !state.directV5MessagingState.sessions[index].replacementRequired,
+                  routing.peerSendRoute.isUsable(at: now) else { throw DirectV5Delivery.Failure.routeExpired }
+        case .receive:
+            guard state.directV5MessagingState.sessions[index].recovery == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+            guard !state.directV5MessagingState.sessions[index].replacementRequired,
+                  routing.localReceiveRoute.route.lease.isActive(at: now) else { throw DirectV5Delivery.Failure.routeExpired }
+        case .neither:
+            break
+        }
+        return index
+    }
+
+    func updateDirectV5Delivery<Result>(
+        relationshipID: UUID, endpoint: RelayEndpoint, requires: DirectV5LiveRouteRequirement = .send,
+        allowsRecovery: Bool = false,
+        _ update: (inout DirectV5MessagingActivationState.Entry, DirectV5MessagingActivationState.Routing, Date) throws -> Result
+    ) throws -> Result {
+        let current = try loadDirectV5BootstrapState()
+        let now = Date()
+        let index = try directV5DeliveryIndex(
+            in: current, relationshipID: relationshipID, endpoint: endpoint,
+            at: now, requires: requires
+        )
+        let entry = current.directV5MessagingState.sessions[index]
+        guard allowsRecovery || entry.recovery == nil else { throw DirectV5Delivery.Failure.recoveryInProgress }
+        guard allowsRecovery || !entry.replacementRequired else { throw DirectV5Delivery.Failure.routeExpired }
+        guard let routing = entry.routing else { throw DirectV5Delivery.Failure.sessionUnavailable }
+        var updated = entry
+        let result = try update(&updated, routing, now)
+        if updated != entry {
+            var candidate = current
+            candidate.directV5MessagingState.replaceDeliveryEntry(updated, at: index)
+            try saveAnchoredState(candidate, replacing: current)
+        }
+        return result
+    }
+
+    private func preservingLegacyIdentifiers(
+        in current: ClientState,
+        additionalIdentifiers: Set<UUID> = []
+    ) throws -> ClientState {
+        var candidate = current
+        try candidate.directV5BootstrapJournal.preserveLegacyIdentifiers(
+            current.legacyPairwiseIdentifiers.union(additionalIdentifiers)
+        )
+        return candidate
+    }
+
+    private func saveAnchoredState(
+        _ state: ClientState,
+        replacing expectedState: ClientState?
+    ) throws {
         guard !encryptionMaterialDestroyed, !writesSuspended else { throw ClientStateStoreError.encryptionFailed }
         #if !DEBUG
         guard protection == .encrypted else {
@@ -234,6 +1452,9 @@ public actor ClientStateStore {
 
         try withExclusiveFileLock {
             if protection == .insecurePlaintextForTesting {
+                guard state.directV5BootstrapJournal.isEmpty, state.directV5MessagingState.isEmpty else {
+                    throw DirectV5BootstrapJournalError.stateUnavailable
+                }
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     var currentPayload = try readBoundedData(from: fileURL)
                     defer { currentPayload.secureWipe() }
@@ -264,6 +1485,9 @@ public actor ClientStateStore {
                 using: rollbackAnchorStore,
                 scopeDigest: storeScopeDigest
             )
+            if case .empty = prior, !state.directV5BootstrapJournal.isEmpty || !state.directV5MessagingState.isEmpty {
+                throw DirectV5BootstrapJournalError.unauthorizedMutation
+            }
             try requireExpectedState(expectedState, matches: prior)
             let currentRecord = try rollbackAnchorStore.load()
             guard currentRecord?.pending == nil,
@@ -330,6 +1554,7 @@ public actor ClientStateStore {
         guard !writesSuspended else { throw ClientStateStoreError.concurrentUpdate }
         let snapshot = try load()
         writesSuspended = true
+        liveDirectV5Reservations.removeAll()
         return snapshot
     }
 
@@ -406,6 +1631,7 @@ public actor ClientStateStore {
     /// later fresh database starts at the next local generation.
     public func eraseAllLocalState() throws {
         guard !encryptionMaterialDestroyed else { throw ClientStateStoreError.encryptionFailed }
+        liveDirectV5Reservations.removeAll()
         try eraseLocalStateFiles(preservingCiphertext: false)
     }
 
@@ -1040,6 +2266,7 @@ public actor ClientStateStore {
             throw ClientStateStoreError.storageUnavailable
         }
         encryptionMaterialDestroyed = true
+        liveDirectV5Reservations.removeAll()
         suppliedEncryptionKey = nil
         var failure: Error?
         if !usesSuppliedEncryptionKey {

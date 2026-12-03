@@ -58,7 +58,7 @@ final class HeadlessGroupAdmissionTests: XCTestCase {
             stateStore: stateStore,
             displayName: "member"
         )
-        let binding = Data(repeating: 0x61, count: 32)
+        let binding = Data(repeating: 0x61, count: GroupExperimentalParameters.active.digestBytes)
         let expiresAt = startedAt.addingTimeInterval(24 * 60 * 60)
         let preparation = try await member.prepareGroupAdmission(
             groupID: groupID,
@@ -69,7 +69,7 @@ final class HeadlessGroupAdmissionTests: XCTestCase {
         )
         let unrelated = try await member.prepareGroupAdmission(
             groupID: UUID(),
-            invitationBindingDigest: Data(repeating: 0x62, count: 32),
+            invitationBindingDigest: Data(repeating: 0x62, count: GroupExperimentalParameters.active.digestBytes),
             relay: endpoint,
             expiresAt: expiresAt,
             createdAt: startedAt.addingTimeInterval(1.1)
@@ -128,7 +128,7 @@ final class HeadlessGroupAdmissionTests: XCTestCase {
         await XCTAssertAdmissionThrowsErrorAsync(try await member.pinGroupJoinAnchor(
             admissionID: preparation.admissionID,
             anchor: anchor,
-            invitationBindingDigest: Data(repeating: 0xFF, count: 32),
+            invitationBindingDigest: Data(repeating: 0xFF, count: GroupExperimentalParameters.active.digestBytes),
             observedAt: startedAt.addingTimeInterval(3.1)
         ))
         _ = try await member.pinGroupJoinAnchor(
@@ -212,8 +212,8 @@ private actor GroupAdmissionOwnerStore: GroupRuntimeRecordPersistence {
 
 private func makeAdmissionOwnerRecord(groupID: UUID, at date: Date) throws -> GroupRuntimeRecord {
     let memberHandle = GroupScopedMemberHandleV2.generate()
-    let signingKey = try SigningKeyPair.generate()
-    let agreementKey = try AgreementKeyPair.generate()
+    let signingKey = try GroupSigningKeyPairV2.generate()
+    let agreementKey = try GroupAgreementKeyPairV2.generate()
     let admission = try GroupCredentialAdmissionV2.create(
         groupId: groupID,
         memberHandle: memberHandle,

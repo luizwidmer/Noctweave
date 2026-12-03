@@ -19,7 +19,7 @@ public enum MessageEngine {
         )
     }
 
-    public static func createOutboundEndpointSession(
+    static func createOutboundEndpointSession(
         relationship: PairwiseRelationshipV2,
         now: Date = Date()
     ) throws -> (
@@ -97,13 +97,13 @@ public enum MessageEngine {
         )
     }
 
-    public static func prepareMessageKey(
+    static func prepareMessageKey(
         conversation: inout Conversation
     ) throws -> (counter: UInt64, key: SymmetricKey) {
         try conversation.sendChain.nextMessageKey()
     }
 
-    public static func encryptDirectV4(
+    static func encryptDirectV4(
         wirePayload: WirePayloadV2,
         eventID: UUID,
         relationship: PairwiseRelationshipV2,
@@ -132,7 +132,7 @@ public enum MessageEngine {
         return envelope
     }
 
-    public static func encryptDirectV4(
+    static func encryptDirectV4(
         wirePayload: WirePayloadV2,
         eventID: UUID,
         relationship: PairwiseRelationshipV2,

@@ -108,13 +108,15 @@ NoctweaveRelayServer/.build/debug/NoctweaveRelayServer \
   --data-dir /data
 ```
 
-`nw.net-host@1` verifies object IDs before `put`, returns exact bytes and an
-Ed25519-signed hosting receipt from `get`, exposes bounded `has`, and requires
+`nw.net-host@1` verifies object IDs before `put`, returns exact bytes and
+a V2 ML-DSA-87 hosting receipt from `get`, exposes bounded `has`, and requires
 an object-scoped 32-byte capability for `release`. Host receipts attest to
 storage acknowledgement, not publisher identity, consensus finality, content
 safety, or future availability. `get` and `has` are public by object ID so
 clients can retrieve a hosted site; `put` and `release` require the relay
 password, and private object bytes must already be encrypted by the client.
+Start V2 with a fresh host store and enroll its independent receipt key
+through the signed relay identity before publishing new objects.
 
 Passthrough and every host-capable relay require
 `NOCTWEAVE_RELAY_PASSWORD` (or `--access-password`). Passthrough remains a solo,
@@ -177,15 +179,15 @@ disabled unless Noctweb hosting is enabled. Remote
 operations require TLS, HTTPS/WSS, or an explicitly trusted TLS-terminating
 reverse proxy; literal loopback remains available for local development.
 
-`nw.noctweb-data@1` provides finite document collections, cursor listing,
-compare-and-swap revisions, and idempotent mutation retries. A publisher's
-Ed25519 site authority creates the schema. Visitors use fresh per-origin
-ML-DSA-65 account authorities; pages never receive those private keys, relay
+`nw.noctweb-data@2` provides finite document collections, cursor listing,
+compare-and-swap revisions, and idempotent mutation retries. A fresh
+ML-DSA-87 data-publisher authority creates the schema. Visitors use fresh
+per-origin ML-DSA-87 account authorities. Pages never receive those private keys, relay
 passwords, or unrestricted database access. All record payloads must be
 canonical AES-256-GCM ciphertext, and every returned revision retains
 client-verifiable author provenance. The relay still observes routing metadata,
 sizes, timing, pseudonyms, and revisions. See the
-[full service and threat model](../NoctweaveDocumentation/noctweb_data_service_v1.md).
+[full service and threat model](../NoctweaveDocumentation/noctweb_data_service_v2.md).
 
 Set `--noctweb-relay-suffix .example` (or
 `NOCTWEAVE_NOCTWEB_RELAY_SUFFIX`) to choose the human-facing relay namespace
@@ -341,6 +343,11 @@ start the relay with:
 --advertised-endpoint https://relay.example \
 --trusted-reverse-proxy-tls true
 ```
+
+Set the public proxy's minimum TLS version to 1.3 and verify which key
+agreement group and certificate the deployed listener uses. The hardening
+guide covers handshake checks for HTTPS/WSS and native raw TLS.
+[Operator hardening guide](../NoctweaveDocumentation/relay_ops_hardening_guide.md#tls-and-post-quantum-key-agreement)
 
 This flag trusts the deployment boundary, not the mere presence of an
 `X-Forwarded-*` header. The plain backend listener must therefore be firewalled

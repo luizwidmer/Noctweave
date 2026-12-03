@@ -22,9 +22,7 @@ extension RelayEndpoint {
                 return false
             }
             if let directorySigningPublicKey {
-                return try SigningKeyPair.isValidPublicKeyThrowing(
-                    directorySigningPublicKey
-                )
+                return directorySigningPublicKey.count == FederationDirectorySignature.publicKeyBytes
             }
             return true
         }
@@ -293,6 +291,27 @@ public enum OpaqueRouteGapReasonV2: String, Codable, Equatable, CaseIterable {
     case sequenceDiscontinuity
     case digestChainBreak
     case cursorRegression
+}
+
+extension OpaqueRouteSyncResponseV2 {
+    func gap(relativeTo route: LocalOpaqueReceiveRouteV2, detectedAt: Date) -> OpaqueRouteGapStateV2? {
+        let reason: OpaqueRouteGapReasonV2
+        if retentionFloorSequence > route.committedSequence {
+            reason = .retentionExpired
+        } else if startsAfterSequence < route.committedSequence || nextSequence < route.committedSequence {
+            reason = .cursorRegression
+        } else if startsAfterSequence != route.committedSequence {
+            reason = .sequenceDiscontinuity
+        } else if startsAfterRecordDigest != route.committedRecordDigest || !isStructurallyValid {
+            reason = .digestChainBreak
+        } else {
+            return nil
+        }
+        return OpaqueRouteGapStateV2(
+            reason: reason, expectedSequence: route.committedSequence, observedSequence: startsAfterSequence,
+            retentionFloorSequence: retentionFloorSequence, detectedAt: detectedAt
+        )
+    }
 }
 
 public struct OpaqueRouteGapStateV2: Codable, Equatable {

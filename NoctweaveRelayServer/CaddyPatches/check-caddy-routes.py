@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the deployed Caddyfile's exact HTTPS routing and HTTP redirect."""
+"""Verify the deployed Caddyfile's TLS policy, routing, and HTTP redirect."""
 
 import json
 import sys
@@ -19,8 +19,16 @@ def check_config(config):
         if set(by_listener) != {(':443',), (':80',)}:
             raise ValueError("unexpected Caddy HTTP listeners")
         https, http = by_listener[(':443',)], by_listener[(':80',)]
-        if set(https) != {"listen", "routes"} or set(http) != {"listen", "routes"}:
+        if (
+            set(https) - {"tls_connection_policies"} != {"listen", "routes"}
+            or set(http) != {"listen", "routes"}
+        ):
             raise ValueError("unexpected Caddy server behavior")
+        if https.get("tls_connection_policies") != [{
+            "protocol_min": "tls1.3",
+            "curves": ["x25519mlkem768", "x25519", "secp256r1"],
+        }]:
+            raise ValueError("HTTPS listener must enforce TLS 1.3 and support hybrid key exchange")
 
         group = https["routes"][0]["handle"][0]["routes"][0]["group"]
         if not isinstance(group, str) or not group:
@@ -71,7 +79,7 @@ def main() -> int:
     except (ValueError, json.JSONDecodeError) as error:
         print(f"Caddy relay route check failed: {error}", file=sys.stderr)
         return 1
-    print("Caddy /relay proxies exactly and port 80 only redirects to HTTPS")
+    print("Caddy enforces the relay TLS policy, proxies /relay, and redirects port 80 to HTTPS")
     return 0
 
 

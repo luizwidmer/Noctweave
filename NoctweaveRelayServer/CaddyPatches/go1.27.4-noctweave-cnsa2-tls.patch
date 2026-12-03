@@ -1,0 +1,63 @@
+--- a/src/crypto/tls/common.go
++++ b/src/crypto/tls/common.go
+@@ -734,6 +734,10 @@
+ 	// suites might change over time.
+ 	CipherSuites []uint16
+ 
++	// NoctweaveCNSA2 enables the pinned server TLS profile used by Noctweave.
++	// The caller must also constrain the TLS version and disable resumption.
++	NoctweaveCNSA2 bool
++
+ 	// PreferServerCipherSuites is a legacy field and has no effect.
+ 	//
+ 	// It used to control whether the server would follow the client's or the
+@@ -1030,6 +1034,7 @@
+ 		ClientCAs:                           c.ClientCAs,
+ 		InsecureSkipVerify:                  c.InsecureSkipVerify,
+ 		CipherSuites:                        c.CipherSuites,
++		NoctweaveCNSA2:                      c.NoctweaveCNSA2,
+ 		PreferServerCipherSuites:            c.PreferServerCipherSuites,
+ 		SessionTicketsDisabled:              c.SessionTicketsDisabled,
+ 		SessionTicketKey:                    c.SessionTicketKey,
+--- a/src/crypto/tls/handshake_server_tls13.go
++++ b/src/crypto/tls/handshake_server_tls13.go
+@@ -183,6 +183,9 @@
+ 	if fips140tls.Required() {
+ 		preferenceList = allowedCipherSuitesTLS13FIPS
+ 	}
++	if c.config.NoctweaveCNSA2 {
++		preferenceList = []uint16{TLS_AES_256_GCM_SHA384}
++	}
+ 	for _, suiteID := range preferenceList {
+ 		hs.suite = mutualCipherSuiteTLS13(hs.clientHello.cipherSuites, suiteID)
+ 		if hs.suite != nil {
+@@ -207,6 +210,9 @@
+ 	//
+ 	// Finally, pick in our fixed preference order.
+ 	preferredGroups := c.config.curvePreferences(c.vers)
++	if c.config.NoctweaveCNSA2 {
++		preferredGroups = slices.DeleteFunc(preferredGroups, func(group CurveID) bool { return group != MLKEM1024 })
++	}
+ 	preferredGroups = slices.DeleteFunc(preferredGroups, func(group CurveID) bool {
+ 		return !slices.Contains(hs.clientHello.supportedCurves, group)
+ 	})
+@@ -502,6 +508,19 @@
+ 		// incompatible with the client's signature algorithms.
+ 		c.sendAlert(alertHandshakeFailure)
+ 		return err
++	}
++	if c.config.NoctweaveCNSA2 {
++		if hs.sigAlg != MLDSA87 {
++			c.sendAlert(alertHandshakeFailure)
++			return errors.New("tls: Noctweave requires ML-DSA-87 CertificateVerify")
++		}
++		for _, der := range certificate.Certificate {
++			cert, err := x509.ParseCertificate(der)
++			if err != nil || cert.SignatureAlgorithm != x509.MLDSA87 {
++				c.sendAlert(alertBadCertificate)
++				return errors.New("tls: Noctweave requires ML-DSA-87 signatures in the certificate chain")
++			}
++		}
+ 	}
+ 	hs.cert = certificate
+ 

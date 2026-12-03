@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 public enum GroupConversationEventKindV2: String, Codable, Equatable {
@@ -11,7 +10,7 @@ public enum GroupConversationEventKindV2: String, Codable, Equatable {
 /// and accepted epoch membership. They are not relationship, endpoint, persona,
 /// account, installation, or device identifiers.
 public struct GroupConversationEventV2: Codable, Equatable, Identifiable {
-    public static let version = 2
+    public static let version = GroupExperimentalParameters.active.version
 
     public let version: Int
     public let id: UUID
@@ -126,7 +125,7 @@ public struct GroupConversationEventV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        guard version == Self.version,
+        guard GroupExperimentalParameters(version: version) != nil,
               authorMemberHandle.isStructurallyValid,
               authorCredentialHandle.isStructurallyValid,
               createdAt.timeIntervalSince1970.isFinite,
@@ -153,10 +152,8 @@ public struct GroupConversationEventV2: Codable, Equatable, Identifiable {
     }
 
     public var digest: Data? {
-        guard let bytes = try? NoctweaveCoder.encode(self, sortedKeys: true) else {
-            return nil
-        }
-        return Data(SHA256.hash(data: bytes))
+        guard let parameters = GroupExperimentalParameters(version: version) else { return nil }
+        return try? parameters.digest(self)
     }
 }
 

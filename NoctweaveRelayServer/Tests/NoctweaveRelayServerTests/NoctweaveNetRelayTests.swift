@@ -9,7 +9,7 @@ import XCTest
 final class NoctweaveNetRelayTests: XCTestCase {
     func testMalformedHostingReceiptTranscriptFailsClosedWithoutTrapping() {
         let payload = Data("invalid receipt".utf8)
-        let receipt = NoctweaveNetHostingReceipt(
+        let receipt = NoctweaveNetHostingReceiptV2(
             objectID: NoctweaveNetHostPutRequest.objectID(for: payload),
             byteCount: UInt64(payload.count),
             storedAt: Date(timeIntervalSince1970: .nan),
@@ -165,7 +165,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let key = Curve25519.Signing.PrivateKey()
+        let key = try NoctweaveNetHostSigningKeyV2.generate()
         let payload = Data("hosted capsule bytes".utf8)
         let releaseCapability = Data(repeating: 0x29, count: 32)
         let request = NoctweaveNetHostPutRequest(
@@ -182,18 +182,23 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         let store = NoctweaveNetHostStore(
             directoryURL: root,
-            signingPrivateKey: key,
+            signingKey: key,
             maximumObjects: 2,
             maximumTotalBytes: 4_096
         )
         try store.load()
         let receipt = try store.put(request, now: now)
         XCTAssertTrue(receipt.isSignatureValid)
+        XCTAssertEqual(receipt.version, 2)
+        XCTAssertEqual(receipt.signingPublicKey, key.publicKey)
         XCTAssertEqual(try store.fetch(.init(objectID: request.objectID), now: now)?.payload, payload)
+        XCTAssertThrowsError(try NoctweaveNetHostStore(
+            directoryURL: root, signingKey: NoctweaveNetHostSigningKeyV2.generate()
+        ).load())
 
         let restored = NoctweaveNetHostStore(
             directoryURL: root,
-            signingPrivateKey: key,
+            signingKey: key,
             maximumObjects: 2,
             maximumTotalBytes: 4_096
         )
@@ -226,6 +231,38 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
     }
 
+    func testPersistentHostKeyRejectsLegacyKeyAndOrphanedIndex() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try RelayServerSecureFileIO.ensurePrivateDirectory(at: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let previousKey = root.appendingPathComponent("noctweave_net_host_signing_key")
+        let newKey = root.appendingPathComponent("noctweave_net_host_signing_key_v2.json")
+        let previousData = Data(repeating: 1, count: 32)
+        try RelayServerSecureFileIO.writePrivate(previousData, to: previousKey, maximumBytes: 32)
+        XCTAssertThrowsError(try NoctweaveNetHostSigningKeyV2.loadOrGenerate(in: root))
+        XCTAssertEqual(try Data(contentsOf: previousKey), previousData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newKey.path))
+        try FileManager.default.removeItem(at: previousKey)
+
+        let hostStore = root.appendingPathComponent("net-host")
+        try RelayServerSecureFileIO.ensurePrivateDirectory(at: hostStore)
+        let index = hostStore.appendingPathComponent("index.json")
+        let indexData = Data(#"{"version":2,"records":{},"names":{}}"#.utf8)
+        try RelayServerSecureFileIO.writePrivate(indexData, to: index, maximumBytes: 1024)
+        XCTAssertThrowsError(try NoctweaveNetHostSigningKeyV2.loadOrGenerate(in: root))
+        XCTAssertEqual(try Data(contentsOf: index), indexData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newKey.path))
+        try FileManager.default.removeItem(at: hostStore)
+
+        let generated = try NoctweaveNetHostSigningKeyV2.loadOrGenerate(in: root)
+        let originalKeyData = try Data(contentsOf: newKey)
+        let reopened = try NoctweaveNetHostSigningKeyV2.loadOrGenerate(in: root)
+        XCTAssertEqual(reopened.publicKey, generated.publicKey)
+        XCTAssertEqual(try Data(contentsOf: newKey), originalKeyData)
+        let attributes = try FileManager.default.attributesOfItem(atPath: newKey.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
     func testHostStoreRejectsSymlinkedCapsulePayload() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString,
@@ -243,7 +280,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let store = NoctweaveNetHostStore(
             directoryURL: root,
-            signingPrivateKey: Curve25519.Signing.PrivateKey()
+            signingKey: try NoctweaveNetHostSigningKeyV2.generate()
         )
         try store.load()
         _ = try store.put(request, now: now)
@@ -327,8 +364,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let receiptKey = Curve25519.Signing.PrivateKey()
-        let relayKey = try RelayIdentityKeyMaterialV1.generate()
+        let receiptKey = try NoctweaveNetHostSigningKeyV2.generate()
+        let relayKey = try RelayIdentityKeyMaterialV2.generate()
         let suffix = NoctwebRelaySuffixV1(rawValue: ".durable")!
         let now = Date(
             timeIntervalSince1970: floor(Date().timeIntervalSince1970)
@@ -341,27 +378,51 @@ final class NoctweaveNetRelayTests: XCTestCase {
             releaseCapabilityDigest: Data(repeating: 0x11, count: 32),
             idempotencyKey: Data(repeating: 0x12, count: 32)
         )
-        let binding = NoctweaveNetHostNameBindingRequestV1(
+        let publisherKey = try NoctweaveNetHostSigningKeyV2.generate()
+        let binding = try NoctweaveNetHostNameBindingRequestV2.signed(
             relaySuffix: suffix,
             siteLabel: "journal",
             objectID: put.objectID,
-            publisherID: "nwpub1_\(String(repeating: "a", count: 64))",
-            headID: "sha256:\(String(repeating: "b", count: 64))",
+            headID: "sha384:\(String(repeating: "b", count: 96))",
             revision: 1,
             previousObjectID: nil,
-            idempotencyKey: Data(repeating: 0x13, count: 32)
+            idempotencyKey: Data(repeating: 0x13, count: 32),
+            publisherSigningPublicKey: publisherKey.publicKey,
+            hostSigningPublicKey: receiptKey.publicKey,
+            sign: publisherKey.sign(_:)
         )
         let store = NoctweaveNetHostStore(
             directoryURL: root,
-            signingPrivateKey: receiptKey
+            signingKey: receiptKey
         )
         try store.load()
+        let bindRequest = RelayRequest.bindNetHostName(binding)
+        XCTAssertEqual(
+            try RelayCodec.decodeWire(RelayRequest.self, from: RelayCodec.encoder().encode(bindRequest)),
+            bindRequest
+        )
+        let encodedBinding = try RelayCodec.encoder().encode(binding)
+        var modified = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedBinding) as? [String: Any])
+        modified["version"] = 1
+        XCTAssertThrowsError(
+            try RelayCodec.decodeWire(NoctweaveNetHostNameBindingRequestV2.self, from: JSONSerialization.data(withJSONObject: modified))
+        )
+        modified["version"] = 2
+        modified["siteLabel"] = "renamed"
+        let forgedBinding = try RelayCodec.decodeWire(
+            NoctweaveNetHostNameBindingRequestV2.self,
+            from: JSONSerialization.data(withJSONObject: modified)
+        )
+        XCTAssertThrowsError(try store.bindName(forgedBinding, now: now)) {
+            XCTAssertEqual($0 as? NoctweaveNetHostStoreError, .invalidRequest)
+        }
+        XCTAssertFalse(try binding.verifyThrowing(expectedHostSigningPublicKey: relayKey.signingPublicKey))
         _ = try store.put(put, now: now)
         XCTAssertEqual(try store.bindName(binding, now: now), binding)
 
         let reopened = NoctweaveNetHostStore(
             directoryURL: root,
-            signingPrivateKey: receiptKey
+            signingKey: receiptKey
         )
         try reopened.load()
         let request = NoctweaveNetHostNameRequestV1(
@@ -402,7 +463,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             ),
             issuedAt: now
         )
-        let resolution = try NoctweaveNetHostNameResolutionV1.signed(
+        let resolution = try NoctweaveNetHostNameResolutionV3.signed(
             binding: restored,
             updatedAt: now,
             signer: relayKey,
@@ -415,15 +476,18 @@ final class NoctweaveNetRelayTests: XCTestCase {
             )
         )
 
-        let reassignment = NoctweaveNetHostNameBindingRequestV1(
+        let otherPublisher = try NoctweaveNetHostSigningKeyV2.generate()
+        let reassignment = try NoctweaveNetHostNameBindingRequestV2.signed(
             relaySuffix: suffix,
             siteLabel: "journal",
             objectID: put.objectID,
-            publisherID: "nwpub1_\(String(repeating: "c", count: 64))",
             headID: binding.headID,
             revision: 2,
             previousObjectID: binding.objectID,
-            idempotencyKey: Data(repeating: 0x14, count: 32)
+            idempotencyKey: Data(repeating: 0x14, count: 32),
+            publisherSigningPublicKey: otherPublisher.publicKey,
+            hostSigningPublicKey: receiptKey.publicKey,
+            sign: otherPublisher.sign(_:)
         )
         XCTAssertThrowsError(
             try reopened.bindName(reassignment, now: now)
@@ -455,14 +519,14 @@ final class NoctweaveNetRelayTests: XCTestCase {
             transport: .tcp
         )
         let sourceIdentity = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let destinationIdentity = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let hostStore = NoctweaveNetHostStore(
             directoryURL: nil,
-            signingPrivateKey: Curve25519.Signing.PrivateKey()
+            signingKey: try NoctweaveNetHostSigningKeyV2.generate()
         )
         try hostStore.load()
         let payload = Data("federated noctweb object".utf8)
@@ -475,15 +539,18 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         _ = try hostStore.put(put)
         let suffix = NoctwebRelaySuffixV1(rawValue: ".mesh")!
-        let binding = NoctweaveNetHostNameBindingRequestV1(
+        let publisherKey = try NoctweaveNetHostSigningKeyV2.generate()
+        let binding = try NoctweaveNetHostNameBindingRequestV2.signed(
             relaySuffix: suffix,
             siteLabel: "notes",
             objectID: put.objectID,
-            publisherID: "nwpub1_\(String(repeating: "d", count: 64))",
-            headID: "sha256:\(String(repeating: "e", count: 64))",
+            headID: "sha384:\(String(repeating: "e", count: 96))",
             revision: 1,
             previousObjectID: nil,
-            idempotencyKey: Data(repeating: 0x33, count: 32)
+            idempotencyKey: Data(repeating: 0x33, count: 32),
+            publisherSigningPublicKey: publisherKey.publicKey,
+            hostSigningPublicKey: hostStore.signingPublicKey,
+            sign: publisherKey.sign(_:)
         )
         _ = try hostStore.bindName(binding)
 
@@ -595,12 +662,12 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer { try? relay.shutdown() }
 
-        let attacker = try RelayIdentityKeyMaterialV1.generate()
+        let attacker = try RelayIdentityKeyMaterialV2.generate()
         let suffix = NoctwebRelaySuffixV1(rawValue: ".unlisted")!
         let claim = try attacker.makeSignedClaim(
             sequence: 1,
@@ -621,8 +688,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             )
         )
         let response = try relay.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: claim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: claim)
             )
         )
         XCTAssertEqual(response.status, .error)
@@ -663,7 +730,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             federationAllowList: [receiverEndpoint],
             allowPrivateFederationEndpoints: true
         )
-        let peerKey = try RelayIdentityKeyMaterialV1.generate()
+        let peerKey = try RelayIdentityKeyMaterialV2.generate()
         let peerIdentity = RelayIdentityRuntime(keyMaterial: peerKey)
         let peer = try NoctweaveNetRelayTCPHarness(
             port: peerPort,
@@ -680,7 +747,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer {
@@ -689,7 +756,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         }
 
         let forgedSuffix = NoctwebRelaySuffixV1(rawValue: ".forgedpeer")!
-        let forgedKey = try RelayIdentityKeyMaterialV1.generate()
+        let forgedKey = try RelayIdentityKeyMaterialV2.generate()
         let capabilities = RelayCapabilityManifestV2.advertised(
             relayKind: .standard,
             netHostEnabled: true,
@@ -710,8 +777,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             capabilities: capabilities
         )
         let forgedResponse = try receiver.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: forgedClaim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: forgedClaim)
             )
         )
         XCTAssertEqual(forgedResponse.error?.code, .authenticationRequired)
@@ -723,8 +790,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             hostSigningPublicKey: nil
         )
         let admittedResponse = try receiver.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: admittedClaim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: admittedClaim)
             )
         )
         XCTAssertEqual(admittedResponse.status, .success)
@@ -735,8 +802,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
 
         try peer.stopListening()
         let offlineSnapshot = try receiver.send(
-            .getNoctwebNamespaceSnapshotV1(
-                NoctwebNamespaceSnapshotRequestV1(
+            .getNoctwebNamespaceSnapshotV2(
+                NoctwebNamespaceSnapshotRequestV2(
                     federationMode: .manual,
                     federationName: federation.name
                 )
@@ -763,7 +830,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             noctwebRelaySuffix: suffix,
             allowPrivateFederationEndpoints: true
         )
-        let localKey = try RelayIdentityKeyMaterialV1.generate()
+        let localKey = try RelayIdentityKeyMaterialV2.generate()
         let localIdentity = RelayIdentityRuntime(keyMaterial: localKey)
         let relay = try NoctweaveNetRelayTCPHarness(
             port: port,
@@ -772,7 +839,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         defer { try? relay.shutdown() }
 
-        let attacker = try RelayIdentityKeyMaterialV1.generate()
+        let attacker = try RelayIdentityKeyMaterialV2.generate()
         let capabilities = try XCTUnwrap(
             configuration.makeInfo(now: Date()).protocolCapabilities
         )
@@ -785,8 +852,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             capabilities: capabilities
         )
         let forgedResponse = try relay.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: forgedClaim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: forgedClaim)
             )
         )
         XCTAssertEqual(forgedResponse.error?.code, .authenticationRequired)
@@ -798,8 +865,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             hostSigningPublicKey: nil
         )
         let localResponse = try relay.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: localClaim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: localClaim)
             )
         )
         XCTAssertEqual(localResponse.status, .success)
@@ -836,7 +903,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             allowPrivateFederationEndpoints: true
         )
         let peerIdentity = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let acceptedConnections = NoctweaveNetRelayConnectionCounter()
         let peer = try NoctweaveNetRelayTCPHarness(
@@ -855,7 +922,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer {
@@ -868,8 +935,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             hostSigningPublicKey: nil
         )
         let response = try receiver.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: claim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: claim)
             )
         )
         XCTAssertEqual(response.error?.code, .authenticationRequired)
@@ -907,7 +974,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         let receiver = try NoctweaveNetRelayTCPHarness(
@@ -920,7 +987,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer {
@@ -929,8 +996,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         }
 
         let response = try receiver.send(
-            .getNoctwebNamespaceSnapshotV1(
-                NoctwebNamespaceSnapshotRequestV1(
+            .getNoctwebNamespaceSnapshotV2(
+                NoctwebNamespaceSnapshotRequestV2(
                     federationMode: .manual,
                     federationName: federation.name
                 )
@@ -963,7 +1030,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             allowPrivateFederationEndpoints: true
         )
         let configurationStore = RelayConfigurationStore(initialConfiguration)
-        let receiverKey = try RelayIdentityKeyMaterialV1.generate()
+        let receiverKey = try RelayIdentityKeyMaterialV2.generate()
         let receiverConnections = NoctweaveNetRelayConnectionCounter()
         let receiver = try NoctweaveNetRelayTCPHarness(
             port: receiverPort,
@@ -983,7 +1050,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             federationAllowList: [],
             allowPrivateFederationEndpoints: true
         )
-        let liveSourceKey = try RelayIdentityKeyMaterialV1.generate()
+        let liveSourceKey = try RelayIdentityKeyMaterialV2.generate()
         let liveSourceIdentity = RelayIdentityRuntime(keyMaterial: liveSourceKey)
         let liveSourceConfigurationStore = RelayConfigurationStore(
             liveSourceConfiguration
@@ -996,7 +1063,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         defer { try? liveSource.shutdown() }
 
-        let sourceKey = try RelayIdentityKeyMaterialV1.generate()
+        let sourceKey = try RelayIdentityKeyMaterialV2.generate()
         let sourceClaim = try sourceKey.makeSignedClaim(
             sequence: 1,
             relayKind: .standard,
@@ -1123,7 +1190,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             ).status,
             .success
         )
-        let delivery = try FederatedOpaqueRouteDeliveryV1.signed(
+        let delivery = try FederatedOpaqueRouteDeliveryV2.signed(
             sourceIdentity: sourceClaim,
             sourceKey: sourceKey,
             destinationRelayID: receiverKey.relayID,
@@ -1151,7 +1218,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             advertisedEndpoints: [sourceEndpoint],
             hostSigningPublicKey: nil
         )
-        let liveDelivery = try FederatedOpaqueRouteDeliveryV1.signed(
+        let liveDelivery = try FederatedOpaqueRouteDeliveryV2.signed(
             sourceIdentity: liveClaim,
             sourceKey: liveSourceKey,
             destinationRelayID: receiverKey.relayID,
@@ -1240,7 +1307,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             allowPrivateFederationEndpoints: true
         )
         let destinationIdentity = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let destinationInfo = try destinationIdentity.authenticatedInfo(
             destinationConfiguration.makeInfo(now: Date()),
@@ -1268,7 +1335,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: firstStore
         )
@@ -1283,7 +1350,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: secondStore
         )
@@ -1306,7 +1373,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer {
@@ -1379,7 +1446,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             noctwebRelaySuffix: suffix,
             allowPrivateFederationEndpoints: true
         )
-        let sourceKey = try RelayIdentityKeyMaterialV1.generate()
+        let sourceKey = try RelayIdentityKeyMaterialV2.generate()
         let sourceIdentity = RelayIdentityRuntime(keyMaterial: sourceKey)
         let sourceInfo = try sourceIdentity.authenticatedInfo(
             sourceConfiguration.makeInfo(now: Date()),
@@ -1419,7 +1486,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: firstStore
         )
@@ -1433,7 +1500,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: secondStore
         )
@@ -1447,7 +1514,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: thirdStore
         )
@@ -1456,7 +1523,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             configuration: sourceConfiguration,
             identity: sourceIdentity
         )
-        let receiverKey = try RelayIdentityKeyMaterialV1.generate()
+        let receiverKey = try RelayIdentityKeyMaterialV2.generate()
         let receiver = try NoctweaveNetRelayTCPHarness(
             port: receiverPort,
             configuration: RelayConfiguration(
@@ -1520,7 +1587,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             advertisedEndpoints: [offlineEndpoint, sourceEndpoint],
             hostSigningPublicKey: nil
         )
-        let delivery = try FederatedOpaqueRouteDeliveryV1.signed(
+        let delivery = try FederatedOpaqueRouteDeliveryV2.signed(
             sourceIdentity: sourceClaim,
             sourceKey: sourceKey,
             destinationRelayID: receiverKey.relayID,
@@ -1533,8 +1600,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             try receiver.send(.deliverOpaqueRouteV1(delivery)).error?.code,
             RelayErrorCode.authenticationRequired
         )
-        let namespaceClaim = RelayRequest.claimNoctwebNamespaceV1(
-            NoctwebNamespaceClaimRequestV1(identity: sourceClaim)
+        let namespaceClaim = RelayRequest.claimNoctwebNamespaceV2(
+            NoctwebNamespaceClaimRequestV2(identity: sourceClaim)
         )
         XCTAssertEqual(
             try receiver.send(namespaceClaim).error?.code,
@@ -1602,7 +1669,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             corruptDirectorySignature: true
         )
@@ -1617,7 +1684,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             onInboundRequest: { request in
                 if case .listFederationNodes = request.body {
@@ -1638,7 +1705,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         let receiverStore = RelayStore(fileURL: nil, temporalBucketSeconds: 0)
@@ -1657,7 +1724,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             relayStore: receiverStore
         )
@@ -1668,7 +1735,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             try? invalidCoordinator.shutdown()
         }
 
-        let claimantKey = try RelayIdentityKeyMaterialV1.generate()
+        let claimantKey = try RelayIdentityKeyMaterialV2.generate()
         let claimantEndpoint = RelayEndpoint(
             host: "127.0.0.1",
             port: UInt16(try reserveRelayTestPort()),
@@ -1687,8 +1754,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
             )
         )
         let response = try receiver.send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: claimantClaim)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: claimantClaim)
             )
         )
         XCTAssertEqual(response.error?.code, .authenticationRequired)
@@ -1731,7 +1798,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             transport: .tcp
         )
         let suffix = NoctwebRelaySuffixV1(rawValue: ".converge")!
-        let oldIdentity = try RelayIdentityKeyMaterialV1.generate()
+        let oldIdentity = try RelayIdentityKeyMaterialV2.generate()
         let firstIdentity = RelayIdentityRuntime(keyMaterial: oldIdentity)
         let firstConfiguration = RelayConfiguration(
             kind: .standard,
@@ -1761,7 +1828,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             port: secondPort,
             configuration: secondConfiguration,
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             configurationStore: secondConfigurationStore
         )
@@ -1770,7 +1837,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             try? second.shutdown()
         }
 
-        let newIdentity = try RelayIdentityKeyMaterialV1.generate()
+        let newIdentity = try RelayIdentityKeyMaterialV2.generate()
         let now = Date(
             timeIntervalSince1970: floor(Date().timeIntervalSince1970)
         )
@@ -1782,8 +1849,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         XCTAssertEqual(
             try first.send(
-                .claimNoctwebNamespaceV1(
-                    NoctwebNamespaceClaimRequestV1(
+                .claimNoctwebNamespaceV2(
+                    NoctwebNamespaceClaimRequestV2(
                         identity: oldClaim
                     )
                 )
@@ -1815,7 +1882,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         updatedSecond.federationAllowList = [firstEndpoint, successorEndpoint]
         secondConfigurationStore.replace(with: updatedSecond)
 
-        let rotation = try RelayIdentityRotationV1.signed(
+        let rotation = try RelayIdentityRotationV2.signed(
             from: oldIdentity,
             to: newIdentity,
             sequence: oldClaim.claim.sequence + 1,
@@ -1834,8 +1901,8 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         XCTAssertEqual(
             try first.send(
-                .rotateNoctwebNamespaceV1(
-                    NoctwebNamespaceRotationRequestV1(
+                .rotateNoctwebNamespaceV2(
+                    NoctwebNamespaceRotationRequestV2(
                         rotation: rotation,
                         newIdentity: newClaim
                     )
@@ -1848,7 +1915,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 == newIdentity.relayID
         })
 
-        let release = try NoctwebNamespaceReleaseV1.signed(
+        let release = try NoctwebNamespaceReleaseV2.signed(
             suffix: suffix,
             owner: newIdentity,
             sequence: rotation.sequence + 1,
@@ -1856,7 +1923,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         )
         XCTAssertEqual(
             try first.send(
-                .releaseNoctwebNamespaceV1(release)
+                .releaseNoctwebNamespaceV2(release)
             ).status,
             .success
         )
@@ -1900,7 +1967,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
             temporalBucketSeconds: 0
         )
         let sourceIdentity = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let source = try NoctweaveNetRelayTCPHarness(
             port: sourcePort,
@@ -1910,7 +1977,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
         defer { try? source.shutdown() }
         let sourceHostStore = NoctweaveNetHostStore(
             directoryURL: nil,
-            signingPrivateKey: Curve25519.Signing.PrivateKey()
+            signingKey: try NoctweaveNetHostSigningKeyV2.generate()
         )
         try sourceHostStore.load()
         let advertiser = NoctwebNamespaceAdvertiser(
@@ -1942,7 +2009,7 @@ final class NoctweaveNetRelayTests: XCTestCase {
                 allowPrivateFederationEndpoints: true
             ),
             identity: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             )
         )
         defer { try? destination.shutdown() }
@@ -2180,7 +2247,7 @@ private final class NoctweaveNetRelayTCPHarness {
 
     func namespaceRecord(
         for suffix: NoctwebRelaySuffixV1
-    ) -> NoctwebNamespaceRecordV1? {
+    ) -> NoctwebNamespaceRecordV2? {
         store.noctwebNamespaceRecord(for: suffix)
     }
 }

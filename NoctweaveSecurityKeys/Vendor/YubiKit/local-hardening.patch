@@ -1,6 +1,8 @@
+diff --git a/YubiKit/YubiKit/APDU.swift b/YubiKit/YubiKit/APDU.swift
+index eff0eb6..dc6df9f 100644
 --- a/YubiKit/YubiKit/APDU.swift
 +++ b/YubiKit/YubiKit/APDU.swift
-@@ -77,6 +77,6 @@
+@@ -77,6 +77,6 @@ struct APDU: Sendable, CustomStringConvertible {
  
      /// A string representation of the APDU for debugging purposes.
      var description: String {
@@ -8,42 +10,52 @@
 +        "APDU(cla: \(cla.hexValue), ins: \(ins.hexValue), p1: \(p1.hexValue), p2: \(p2.hexValue), commandBytes: \(command?.count ?? 0))"
      }
  }
---- a/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift
-+++ b/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift
-@@ -100,6 +100,12 @@
-         device: HID.YubiKeyDevice
-     ) async throws(FIDOConnectionError) -> HIDFIDOConnection {
-         try await HIDFIDOConnection(device: device)
-+    }
-+
-+    /// Noctweave addition: the OS registry identity of the device on this authenticated
-+    /// connection. This is process-local presence state, never a persisted key identity.
-+    public func connectedRegistryEntryID() async throws(FIDOConnectionError) -> UInt64 {
-+        try await HIDConnectionManager.shared.registryEntryID(for: locationID)
+diff --git a/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection+IOKit.swift b/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection+IOKit.swift
+index 0ede1c9..b455c65 100644
+--- a/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection+IOKit.swift
++++ b/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection+IOKit.swift
+@@ -85,6 +85,19 @@ final class HIDConnectionManager: @unchecked Sendable, HasFIDOLogger {
+         logger.debug("HID connection established")
      }
  
-     /// Closes the connection to the YubiKey.
-@@ -213,6 +219,17 @@
-             }
-             self.logger.debug("Enumerated FIDO HID devices", metadata: ["count": .stringConvertible(yubikeys.count)])
-             return yubikeys
-+        }
-+    }
-+
-+    // Noctweave addition: resolve the actual open handle, never a name or vendor match.
-+    func registryEntryID(for locationID: Int) async throws(FIDOConnectionError) -> UInt64 {
++    // Noctweave addition: resolve only the open handle belonging to this connection.
++    func registryEntryID(for locationID: Int, didClose: Promise<Error?>) async throws(FIDOConnectionError) -> UInt64 {
 +        try await runloop.perform { () -> Result<UInt64, FIDOConnectionError> in
-+            guard let state = self.openConnections[locationID] else { return .failure(.connectionLost) }
++            guard let state = self.openConnections[locationID], state.didClose === didClose else {
++                return .failure(.connectionLost)
++            }
 +            var identity: UInt64 = 0
 +            guard IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(state.device), &identity) == KERN_SUCCESS,
 +                  identity != 0 else { return .failure(.connectionLost) }
 +            return .success(identity)
-         }
++        }
++    }
++
+     func sendPacket(_ packet: Data, to locationID: Int, didClose: Promise<Error?>) async throws(FIDOConnectionError) {
+         logger.debug("Sending HID packet", metadata: ["bytes": .stringConvertible(packet.count)])
+         try await runloop.perform {
+diff --git a/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift b/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift
+index dbf69ab..df97ad1 100644
+--- a/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift
++++ b/YubiKit/YubiKit/Connection/FIDO/HIDFIDOConnection.swift
+@@ -122,6 +122,12 @@ public struct HIDFIDOConnection: Sendable, FIDOConnection {
+         try await HIDFIDOConnection(device: device)
      }
  
++    /// Noctweave addition: the OS registry identity of the device on this authenticated
++    /// connection. This is process-local presence state, never a persisted key identity.
++    public func connectedRegistryEntryID() async throws(FIDOConnectionError) -> UInt64 {
++        try await HIDConnectionManager.shared.registryEntryID(for: locationID, didClose: didClose)
++    }
++
+     /// Closes the connection to the YubiKey.
+     ///
+     /// - Parameter error: Optional error that caused the connection to close.
+diff --git a/YubiKit/YubiKit/SCP/SCPState.swift b/YubiKit/YubiKit/SCP/SCPState.swift
+index dc162ae..47626ff 100644
 --- a/YubiKit/YubiKit/SCP/SCPState.swift
 +++ b/YubiKit/YubiKit/SCP/SCPState.swift
-@@ -25,9 +25,6 @@
+@@ -25,9 +25,6 @@ public actor SCPState: HasSCPLogger {
      }
  
      func encrypt(_ data: Data) throws(EncryptionError) -> Data {
@@ -53,7 +65,7 @@
          let paddedData = data.bitPadded()
          var ivData = Data(count: 12)
          ivData.append(self.encCounter.bigEndian.data)
-@@ -51,9 +48,6 @@
+@@ -51,9 +48,6 @@ public actor SCPState: HasSCPLogger {
          guard let unpadded = unpadData(decrypted) else {
              throw .decryptionFailed(nil)  // Invalid padding in decrypted data
          }
@@ -63,9 +75,11 @@
          return unpadded
      }
  
+diff --git a/YubiKit/YubiKit/Utilities/Logger+Extensions.swift b/YubiKit/YubiKit/Utilities/Logger+Extensions.swift
+index e778c41..53c8db8 100644
 --- a/YubiKit/YubiKit/Utilities/Logger+Extensions.swift
 +++ b/YubiKit/YubiKit/Utilities/Logger+Extensions.swift
-@@ -83,7 +83,8 @@
+@@ -83,7 +83,8 @@ extension Logger {
          line: UInt = #line
      ) {
          #if DEBUG
@@ -75,7 +89,7 @@
          #endif
      }
  
-@@ -94,7 +95,8 @@
+@@ -94,7 +95,8 @@ extension Logger {
          line: UInt = #line
      ) {
          #if DEBUG
@@ -85,9 +99,11 @@
          #endif
      }
  
+diff --git a/YubiKit/YubiKit/Utilities/Logs.swift b/YubiKit/YubiKit/Utilities/Logs.swift
+index 911cfe7..4e908cd 100644
 --- a/YubiKit/YubiKit/Utilities/Logs.swift
 +++ b/YubiKit/YubiKit/Utilities/Logs.swift
-@@ -19,10 +19,10 @@
+@@ -19,10 +19,10 @@ import Logging
  ///
  /// Defaults to `debug` on stdout when YubiKit is compiled with `DEBUG`, or `info` on stderr otherwise.
  /// Use ``configure(logLevel:factory:)`` to override the level or backend.
@@ -100,7 +116,7 @@
  public enum Logs {
      /// Sets YubiKit's log level and backend.
      ///
-@@ -31,7 +31,7 @@
+@@ -31,7 +31,7 @@ public enum Logs {
      /// - Parameters:
      ///   - logLevel: Minimum severity. Defaults to `.debug` when YubiKit is compiled with `DEBUG`,
      ///     or `.info` otherwise. A custom backend uses its own default level.

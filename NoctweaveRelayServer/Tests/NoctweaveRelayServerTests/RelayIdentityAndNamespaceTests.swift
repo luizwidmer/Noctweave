@@ -49,7 +49,7 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
     }
 
     func testSignedRelayIdentityBindsCapabilitiesEndpointAndSuffix() throws {
-        let key = try RelayIdentityKeyMaterialV1.generate()
+        let key = try RelayIdentityKeyMaterialV2.generate()
         let configuration = RelayConfiguration(
             federation: federation,
             advertisedEndpoint: endpoint,
@@ -69,6 +69,8 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
             NoctwebRelaySuffixV1(rawValue: ".signed")
         )
         XCTAssertEqual(info.relayIdentity?.claim.advertisedEndpoints, [endpoint])
+        XCTAssertEqual(info.relayIdentity?.signatureAlgorithm, "ML-DSA-87")
+        XCTAssertEqual(info.relayIdentity?.claim.capabilityDigest.count, 48)
         XCTAssertEqual(
             try RelayCodec.decoder().decode(
                 RelayInfo.self,
@@ -78,9 +80,47 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
         )
     }
 
+    func testPersistentIdentityRequiresFreshDataAndReusesOnlyV2Key() throws {
+        let dataDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try RelayServerSecureFileIO.ensurePrivateDirectory(at: dataDirectory)
+        defer { try? FileManager.default.removeItem(at: dataDirectory) }
+        let legacyFile = dataDirectory.appendingPathComponent("relay_identity_v1.json")
+        let oldDatabase = dataDirectory.appendingPathComponent("relay_store.sqlite")
+        let keyFile = dataDirectory.appendingPathComponent("relay_identity_v2.json")
+        let fixture = Data("legacy marker".utf8)
+
+        try fixture.write(to: legacyFile)
+        XCTAssertThrowsError(try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory)) {
+            XCTAssertEqual($0 as? RelayIdentityError, .freshDataDirectoryRequired)
+        }
+        XCTAssertEqual(try Data(contentsOf: legacyFile), fixture)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path))
+        try FileManager.default.removeItem(at: legacyFile)
+
+        try fixture.write(to: oldDatabase)
+        XCTAssertThrowsError(try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory)) {
+            XCTAssertEqual($0 as? RelayIdentityError, .freshDataDirectoryRequired)
+        }
+        XCTAssertEqual(try Data(contentsOf: oldDatabase), fixture)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keyFile.path))
+        try FileManager.default.removeItem(at: oldDatabase)
+
+        let generated = try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory)
+        XCTAssertEqual(try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory), generated)
+        let storedKey = try RelayServerSecureFileIO.read(from: keyFile, maximumBytes: 32_768)
+        var keyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: storedKey) as? [String: Any])
+        XCTAssertEqual(keyObject["version"] as? Int, 2)
+
+        keyObject["version"] = 1
+        let mislabeledKey = try JSONSerialization.data(withJSONObject: keyObject)
+        try RelayServerSecureFileIO.writePrivate(mislabeledKey, to: keyFile, maximumBytes: 32_768)
+        XCTAssertThrowsError(try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory))
+        XCTAssertEqual(try RelayServerSecureFileIO.read(from: keyFile, maximumBytes: 32_768), mislabeledKey)
+    }
+
     func testRelayIdentityRuntimeRejectsUnrepresentableTimestamp() throws {
         let runtime = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let configuration = RelayConfiguration(
             federation: federation,
@@ -97,11 +137,44 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
         }
     }
 
+    func testCoordinatorDirectoryCreatesSeparateV2KeyAndRejectsLegacyState() throws {
+        let dataDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try RelayServerSecureFileIO.ensurePrivateDirectory(at: dataDirectory)
+        defer { try? FileManager.default.removeItem(at: dataDirectory) }
+        let oldKey = dataDirectory.appendingPathComponent("coordinator_directory_signing_key")
+        let marker = Data("legacy key marker".utf8)
+        try marker.write(to: oldKey)
+        XCTAssertThrowsError(try FederationDirectorySignature.loadOrGenerate(in: dataDirectory, configuredKey: nil))
+        XCTAssertEqual(try Data(contentsOf: oldKey), marker)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dataDirectory.appendingPathComponent("coordinator_directory_signing_key_v2").path))
+        try FileManager.default.removeItem(at: oldKey)
+
+        let directoryKey = try FederationDirectorySignature.loadOrGenerate(in: dataDirectory, configuredKey: nil)
+        XCTAssertEqual(try FederationDirectorySignature.loadOrGenerate(in: dataDirectory, configuredKey: nil), directoryKey)
+        let directoryPublicKey = try FederationDirectorySignature.publicKeyDataThrowing(from: directoryKey)
+        XCTAssertEqual(directoryPublicKey.count, 2_592)
+        let relayKey = try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDirectory)
+        XCTAssertNotEqual(directoryPublicKey, relayKey.signingPublicKey)
+
+        let issuedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = try FederationDirectorySignature.signedSnapshot(
+            from: FederationDirectorySnapshot(
+                mode: .curated, federationName: "friends", issuedAt: issuedAt,
+                validUntil: issuedAt.addingTimeInterval(60), maxStalenessSeconds: 60, nodes: []
+            ),
+            privateKeyData: directoryKey
+        )
+        XCTAssertEqual(snapshot.version, 2)
+        XCTAssertEqual(snapshot.signatureAlgorithm, "ML-DSA-87")
+        XCTAssertTrue(try FederationDirectorySignature.verifyThrowing(snapshot: snapshot, trustedPublicKey: directoryPublicKey))
+        XCTAssertFalse(try FederationDirectorySignature.verifyThrowing(snapshot: snapshot, trustedPublicKey: relayKey.signingPublicKey))
+    }
+
     func testDuplicateAndExpiredClaimsNeverReleaseOwnership() throws {
-        let owner = try RelayIdentityKeyMaterialV1.generate()
-        let attacker = try RelayIdentityKeyMaterialV1.generate()
+        let owner = try RelayIdentityKeyMaterialV2.generate()
+        let attacker = try RelayIdentityKeyMaterialV2.generate()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        var ledger = NoctwebNamespaceLedgerV1()
+        var ledger = NoctwebNamespaceLedgerV2()
         try ledger.claim(
             try identity(owner, suffix: ".durable", sequence: 1, now: now, lifetime: 60),
             now: now
@@ -116,23 +189,23 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
             )
         ) {
             XCTAssertEqual(
-                $0 as? NoctwebNamespaceLedgerErrorV1,
+                $0 as? NoctwebNamespaceLedgerErrorV2,
                 .suffixAlreadyOwned
             )
         }
     }
 
     func testRotationAndReleaseRequireCryptographicContinuity() throws {
-        let oldKey = try RelayIdentityKeyMaterialV1.generate()
-        let newKey = try RelayIdentityKeyMaterialV1.generate()
+        let oldKey = try RelayIdentityKeyMaterialV2.generate()
+        let newKey = try RelayIdentityKeyMaterialV2.generate()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let suffix = NoctwebRelaySuffixV1(rawValue: ".rotate")!
-        var ledger = NoctwebNamespaceLedgerV1()
+        var ledger = NoctwebNamespaceLedgerV2()
         try ledger.claim(
             try identity(oldKey, suffix: suffix.rawValue, sequence: 1, now: now),
             now: now
         )
-        let rotation = try RelayIdentityRotationV1.signed(
+        let rotation = try RelayIdentityRotationV2.signed(
             from: oldKey,
             to: newKey,
             sequence: 2,
@@ -150,7 +223,7 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
         )
         XCTAssertEqual(ledger.record(for: suffix)?.ownerRelayID, newKey.relayID)
 
-        let release = try NoctwebNamespaceReleaseV1.signed(
+        let release = try NoctwebNamespaceReleaseV2.signed(
             suffix: suffix,
             owner: newKey,
             sequence: 3,
@@ -170,7 +243,7 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
             )
         ) {
             XCTAssertEqual(
-                $0 as? NoctwebNamespaceLedgerErrorV1,
+                $0 as? NoctwebNamespaceLedgerErrorV2,
                 .suffixTombstoned
             )
         }
@@ -188,7 +261,7 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let database = root.appendingPathComponent("relay.sqlite")
         let now = Date()
-        let owner = try RelayIdentityKeyMaterialV1.generate()
+        let owner = try RelayIdentityKeyMaterialV2.generate()
         let claim = try identity(
             owner,
             suffix: ".persistent",
@@ -218,7 +291,7 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let database = root.appendingPathComponent("relay.sqlite")
         let now = Date()
-        let owner = try RelayIdentityKeyMaterialV1.generate()
+        let owner = try RelayIdentityKeyMaterialV2.generate()
         let suffix = NoctwebRelaySuffixV1(rawValue: ".rosterfault")!
         let configuration = RelayConfiguration(
             federation: federation,
@@ -254,8 +327,8 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
 
     func testManualNamespaceRotationRejectsUnlistedSuccessor() throws {
         let now = Date()
-        let owner = try RelayIdentityKeyMaterialV1.generate()
-        let successor = try RelayIdentityKeyMaterialV1.generate()
+        let owner = try RelayIdentityKeyMaterialV2.generate()
+        let successor = try RelayIdentityKeyMaterialV2.generate()
         let suffix = ".unlistedrotation"
         let oldIdentity = try identity(owner, suffix: suffix, sequence: 1, now: now)
         let unlistedEndpoint = RelayEndpoint(
@@ -285,20 +358,20 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
                 federation: federation
             ),
             relayIdentityRuntime: RelayIdentityRuntime(
-                keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+                keyMaterial: try RelayIdentityKeyMaterialV2.generate()
             ),
             forwardingRequestTimeoutSeconds: 2
         )
         let channel = EmbeddedChannel(handler: handler)
         defer { _ = try? channel.finish() }
-        let rotation = try RelayIdentityRotationV1.signed(
+        let rotation = try RelayIdentityRotationV2.signed(
             from: owner,
             to: successor,
             sequence: 2,
             issuedAt: now
         )
-        let request = RelayRequest.rotateNoctwebNamespaceV1(
-            NoctwebNamespaceRotationRequestV1(
+        let request = RelayRequest.rotateNoctwebNamespaceV2(
+            NoctwebNamespaceRotationRequestV2(
                 rotation: rotation,
                 newIdentity: newIdentity
             )
@@ -322,13 +395,13 @@ final class RelayIdentityAndNamespaceTests: XCTestCase {
     }
 
     private func identity(
-        _ key: RelayIdentityKeyMaterialV1,
+        _ key: RelayIdentityKeyMaterialV2,
         suffix: String,
         sequence: Int,
         now: Date,
         lifetime: TimeInterval = 24 * 60 * 60,
         endpoint: RelayEndpoint? = nil
-    ) throws -> SignedRelayIdentityClaimV1 {
+    ) throws -> SignedRelayIdentityClaimV2 {
         try key.makeSignedClaim(
             sequence: sequence,
             relayKind: .standard,

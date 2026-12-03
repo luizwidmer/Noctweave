@@ -84,11 +84,10 @@ bun run desktop:prepare
 bun run desktop:dev
 ```
 
-The launcher pins Electrobun 2.0.5 and keeps its Bun main process. Source
-builds and release checks require Bun 1.4.4 or newer, including its fixes for
-the bundled Brotli decoder and TLS trust store. The prepare, build, dev, and
-watch entrypoints reject an older host Bun before starting Electrobun; the
-`engines.bun` declaration alone is not an execution gate. Preparation uses the ignored,
+The launcher pins Electrobun 2.0.8, which packages Bun 1.4.4 for its main
+process. Source builds and release checks require Bun 1.4.5 or newer. The
+prepare, build, dev, and watch entrypoints check the host version before
+starting Electrobun. Preparation uses the ignored,
 owner-only `.local/hutch-store` toolchain cache, verifies the paired build tools,
 and projects SDK aliases into the ignored
 `.hutch/devkit` directory; the TypeScript 7 configuration clears the generated
@@ -201,9 +200,13 @@ metadata, federation records, and enabled Noctweb site-data snapshots in
 `relay_store.sqlite`.
 
 Host-capable relays additionally store exact Noctweave Net object bytes under
-`/data/net-host`, a bounded metadata index, and a stable Ed25519 receipt key.
-The relay's persistent ML-DSA-65 identity is stored as
-`/data/relay_identity_v1.json` with owner-only permissions. Namespace records,
+`/data/net-host`, a bounded V3 metadata index, and an independent ML-DSA-87 receipt key in
+`/data/noctweave_net_host_signing_key_v2.json`. Use a fresh host store and
+publish objects again to obtain V2 receipts.
+The relay stores its persistent ML-DSA-87 identity in
+`/data/relay_identity_v2.json` with owner-only permissions. Start the V2 relay
+with a fresh data directory and enroll its new identity in any peer trust
+configuration. Keep earlier data directories separate. Namespace records,
 including irreversible suffix tombstones, are stored transactionally in
 SQLite. Back up the data directory as one security boundary.
 

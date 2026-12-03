@@ -49,24 +49,13 @@ public enum NoctweaveGroupArchitectureV2 {
     public static let maximumWelcomeBytes = 4 * 1_024 * 1_024
 }
 
-/// Aggregate structural predicates intentionally remain nonthrowing for UI and
-/// persistence inspection. Throwing protocol paths call this probe first so a
-/// missing local ML-DSA/ML-KEM runtime is never misclassified as peer-invalid
-/// key material.
-enum GroupCryptographicRuntimeProbeV2 {
-    static func requireAlgorithms(
-        signingPublicKey: Data = Data(),
-        agreementPublicKey: Data = Data()
-    ) throws {
-        _ = try SigningKeyPair.isValidPublicKeyThrowing(signingPublicKey)
-        _ = try AgreementKeyPair.isValidPublicKeyThrowing(agreementPublicKey)
-    }
-}
-
 /// Names are deliberately explicit about interoperability and review status.
 public enum GroupProtocolProfile: String, Codable, Equatable, Hashable, CaseIterable {
-    /// The existing Noctweave post-quantum construction. It is not RFC 9420 MLS.
+    /// The historical Noctweave group profile used by local archives.
     case noctweavePQExperimentalV2 = "nw.pq-group.experimental-2"
+
+    /// Noctweave's experimental ML-DSA-87 and ML-KEM-1024 group profile.
+    case noctweavePQExperimentalV3 = "nw.pq-group.experimental-3"
 
     /// Reserved for a provider that independently demonstrates RFC 9420 conformance.
     case mlsRFC9420V1 = "mls.rfc9420-1"
@@ -78,7 +67,7 @@ public enum GroupProtocolProfile: String, Codable, Equatable, Hashable, CaseIter
         switch self {
         case .mlsRFC9420V1:
             return false
-        case .noctweavePQExperimentalV2, .mlsPQHybridExperimentalV1:
+        case .noctweavePQExperimentalV2, .noctweavePQExperimentalV3, .mlsPQHybridExperimentalV1:
             return true
         }
     }
@@ -87,12 +76,8 @@ public enum GroupProtocolProfile: String, Codable, Equatable, Hashable, CaseIter
     /// implementation claim. Only exact profile/ciphersuite pairs returned
     /// here may be selected by the current provider boundary.
     public var implementedCipherSuite: String? {
-        switch self {
-        case .noctweavePQExperimentalV2:
-            return NoctweaveSignedGroupV2.experimentalCipherSuite
-        case .mlsRFC9420V1, .mlsPQHybridExperimentalV1:
-            return nil
-        }
+        let selection = GroupExperimentalParameters.active.selection
+        return self == selection.profile ? selection.cipherSuite : nil
     }
 }
 
@@ -142,8 +127,8 @@ public struct GroupProtocolOfferV2: Codable, Equatable {
 
     public static let currentExperimental = GroupProtocolOfferV2(suites: [
         GroupProtocolSuiteOfferV2(
-            profile: .noctweavePQExperimentalV2,
-            cipherSuite: NoctweaveSignedGroupV2.experimentalCipherSuite
+            profile: GroupProtocolSelectionV2.currentExperimental.profile,
+            cipherSuite: GroupProtocolSelectionV2.currentExperimental.cipherSuite
         )
     ])
 
@@ -192,22 +177,325 @@ public struct GroupProtocolSelectionV2: Codable, Equatable, Hashable {
         }
     }
 
-    public static let currentExperimental = GroupProtocolSelectionV2(
+    public static let currentExperimental = GroupExperimentalParameters.active.selection
+
+    static let experimentalV2 = GroupProtocolSelectionV2(
         profile: .noctweavePQExperimentalV2,
         cipherSuite: NoctweaveSignedGroupV2.experimentalCipherSuite
     )
 
+    static let experimentalV3 = GroupProtocolSelectionV2(
+        profile: .noctweavePQExperimentalV3,
+        cipherSuite: "Noctweave-PQ-Group-Experimental-ML-KEM-1024-ML-DSA-87-AES-256-GCM-SHA384-3"
+    )
+
+    /// Recognizes selections whose signed admission records can be decoded.
     public var isStructurallyValid: Bool {
+        GroupExperimentalParameters(selection: self) != nil
+    }
+
+    /// Required for negotiation and active group crypto operations.
+    var isSupportedByProvider: Bool {
         moduleVersion == NoctweaveGroupArchitectureV2.moduleVersion
             && profile.implementedCipherSuite == cipherSuite
     }
 
     public var digest: Data? {
-        guard isStructurallyValid,
+        guard let parameters = GroupExperimentalParameters(selection: self),
               let encoded = try? NoctweaveCoder.encode(self, sortedKeys: true) else {
             return nil
         }
-        return Data(SHA256.hash(data: encoded))
+        return parameters.digest(encoded)
+    }
+}
+
+enum GroupExperimentalParameters: Equatable {
+    case experimentalV2
+    case experimentalV3
+
+    static let active: Self = .experimentalV3
+
+    init?(selection: GroupProtocolSelectionV2) {
+        switch selection {
+        case .experimentalV2: self = .experimentalV2
+        case .experimentalV3: self = .experimentalV3
+        default: return nil
+        }
+    }
+
+    init?(profile: GroupProtocolProfile, cipherSuite: String) {
+        self.init(selection: GroupProtocolSelectionV2(profile: profile, cipherSuite: cipherSuite))
+    }
+
+    init?(version: Int) {
+        switch version {
+        case 2: self = .experimentalV2
+        case 3: self = .experimentalV3
+        default: return nil
+        }
+    }
+
+    init?(digestByteCount: Int) {
+        switch digestByteCount {
+        case SHA256.byteCount: self = .experimentalV2
+        case SHA384.byteCount: self = .experimentalV3
+        default: return nil
+        }
+    }
+
+    var selection: GroupProtocolSelectionV2 {
+        switch self {
+        case .experimentalV2: return .experimentalV2
+        case .experimentalV3: return .experimentalV3
+        }
+    }
+
+    var version: Int {
+        switch self {
+        case .experimentalV2: return 2
+        case .experimentalV3: return 3
+        }
+    }
+
+    var signatureAlgorithm: MLDSAAlgorithm {
+        switch self {
+        case .experimentalV2: return .mlDsa65
+        case .experimentalV3: return .mlDsa87
+        }
+    }
+
+    var agreementAlgorithm: MLKEMAlgorithm {
+        switch self {
+        case .experimentalV2: return .mlKem768
+        case .experimentalV3: return .mlKem1024
+        }
+    }
+
+    var signatureBytes: Int {
+        switch self {
+        case .experimentalV2: return 3_309
+        case .experimentalV3: return 4_627
+        }
+    }
+
+    var digestBytes: Int {
+        switch self {
+        case .experimentalV2: return SHA256.byteCount
+        case .experimentalV3: return SHA384.byteCount
+        }
+    }
+
+    func digest(_ data: Data) -> Data {
+        switch self {
+        case .experimentalV2: return Data(SHA256.hash(data: data))
+        case .experimentalV3: return Data(SHA384.hash(data: data))
+        }
+    }
+
+    func digest<T: Encodable>(_ value: T) throws -> Data {
+        digest(try NoctweaveCoder.encode(value, sortedKeys: true))
+    }
+
+    func requireAlgorithms(signingPublicKey: Data, agreementPublicKey: Data) throws {
+        _ = try signatureAlgorithm.isValidPublicKey(signingPublicKey)
+        _ = try agreementAlgorithm.isValidPublicKey(agreementPublicKey)
+    }
+}
+
+private struct GroupCredentialKeyMaterialV2: Codable, Equatable {
+    let selection: GroupProtocolSelectionV2
+    let privateKeyData: Data
+    let publicKeyData: Data
+    let permitsPrivateKeyOperations: Bool
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case selection
+        case privateKeyData
+        case publicKeyData
+    }
+
+    init(
+        selection: GroupProtocolSelectionV2,
+        privateKeyData: Data,
+        publicKeyData: Data,
+        permitsPrivateKeyOperations: Bool = true
+    ) {
+        self.selection = selection
+        self.privateKeyData = privateKeyData
+        self.publicKeyData = publicKeyData
+        self.permitsPrivateKeyOperations = permitsPrivateKeyOperations
+    }
+
+    init(from decoder: Decoder) throws {
+        try requireExactGroupArchitectureKeys(decoder, CodingKeys.self, optional: ["selection"])
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let selection = try values.contains(.selection)
+            ? values.decode(GroupProtocolSelectionV2.self, forKey: .selection)
+            : .experimentalV2
+        guard selection == .experimentalV3 || !values.contains(.selection) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .selection,
+                in: values,
+                debugDescription: "A group key must declare its exact encoding profile"
+            )
+        }
+        self.init(
+            selection: selection,
+            privateKeyData: try values.decode(Data.self, forKey: .privateKeyData),
+            publicKeyData: try values.decode(Data.self, forKey: .publicKeyData),
+            permitsPrivateKeyOperations: selection.isSupportedByProvider
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        if selection != .experimentalV2 {
+            try values.encode(selection, forKey: .selection)
+        }
+        try values.encode(privateKeyData, forKey: .privateKeyData)
+        try values.encode(publicKeyData, forKey: .publicKeyData)
+    }
+
+    func privateKeyForOperation() throws -> Data {
+        guard permitsPrivateKeyOperations else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return privateKeyData
+    }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.selection == right.selection
+            && left.privateKeyData == right.privateKeyData
+            && left.publicKeyData == right.publicKeyData
+    }
+}
+
+/// Private signing authority minted for one group credential.
+public struct GroupSigningKeyPairV2: Codable, Equatable {
+    private let material: GroupCredentialKeyMaterialV2
+
+    public var selection: GroupProtocolSelectionV2 { material.selection }
+    public var publicKeyData: Data { material.publicKeyData }
+
+    private init(material: GroupCredentialKeyMaterialV2) {
+        self.material = material
+    }
+
+    public static func generate() throws -> Self {
+        try generate(selection: .currentExperimental)
+    }
+
+    static func generate(selection: GroupProtocolSelectionV2) throws -> Self {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        let generated = try parameters.signatureAlgorithm.generateKeyPair()
+        return Self(material: GroupCredentialKeyMaterialV2(
+            selection: selection,
+            privateKeyData: generated.privateKeyData,
+            publicKeyData: generated.publicKeyData
+        ))
+    }
+
+    init(archived key: SigningKeyPair) {
+        self.init(material: GroupCredentialKeyMaterialV2(
+            selection: .experimentalV2,
+            privateKeyData: key.privateKeyData,
+            publicKeyData: key.publicKeyData
+        ))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let material = try GroupCredentialKeyMaterialV2(from: decoder)
+        guard let parameters = GroupExperimentalParameters(selection: material.selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        _ = try parameters.signatureAlgorithm.importKeyPair(
+            privateKeyData: material.privateKeyData,
+            publicKeyData: material.publicKeyData
+        )
+        self.init(material: material)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try material.encode(to: encoder)
+    }
+
+    public func sign(_ data: Data) throws -> Data {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return try parameters.signatureAlgorithm.sign(
+            data,
+            privateKeyData: material.privateKeyForOperation(),
+            publicKeyData: material.publicKeyData
+        )
+    }
+}
+
+/// Private key-establishment material minted for one group credential.
+public struct GroupAgreementKeyPairV2: Codable, Equatable {
+    private let material: GroupCredentialKeyMaterialV2
+
+    public var selection: GroupProtocolSelectionV2 { material.selection }
+    public var publicKeyData: Data { material.publicKeyData }
+    var privateKeyData: Data {
+        get throws { try material.privateKeyForOperation() }
+    }
+
+    private init(material: GroupCredentialKeyMaterialV2) {
+        self.material = material
+    }
+
+    public static func generate() throws -> Self {
+        try generate(selection: .currentExperimental)
+    }
+
+    static func generate(selection: GroupProtocolSelectionV2) throws -> Self {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        let generated = try parameters.agreementAlgorithm.generateKeyPair()
+        return Self(material: GroupCredentialKeyMaterialV2(
+            selection: selection,
+            privateKeyData: generated.privateKeyData,
+            publicKeyData: generated.publicKeyData
+        ))
+    }
+
+    init(archived key: AgreementKeyPair) {
+        self.init(material: GroupCredentialKeyMaterialV2(
+            selection: .experimentalV2,
+            privateKeyData: key.privateKeyData,
+            publicKeyData: key.publicKeyData
+        ))
+    }
+
+    public init(from decoder: Decoder) throws {
+        let material = try GroupCredentialKeyMaterialV2(from: decoder)
+        guard let parameters = GroupExperimentalParameters(selection: material.selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        _ = try parameters.agreementAlgorithm.importKeyPair(
+            privateKeyData: material.privateKeyData,
+            publicKeyData: material.publicKeyData
+        )
+        self.init(material: material)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try material.encode(to: encoder)
+    }
+
+    public func decapsulate(ciphertext: Data) throws -> Data {
+        guard let parameters = GroupExperimentalParameters(selection: selection) else {
+            throw SignedGroupV2Error.unsupportedProfile
+        }
+        return try parameters.agreementAlgorithm.decapsulate(
+            ciphertext: ciphertext,
+            privateKeyData: material.privateKeyForOperation(),
+            publicKeyData: material.publicKeyData
+        )
     }
 }
 
@@ -224,7 +512,7 @@ public enum GroupProtocolNegotiationV2 {
             throw GroupProtocolNegotiationErrorV2.invalidOffer
         }
         if let required {
-            guard required.isStructurallyValid else {
+            guard required.isSupportedByProvider else {
                 throw GroupProtocolNegotiationErrorV2.unsupportedSelection
             }
             let requiredOffer = GroupProtocolSuiteOfferV2(
@@ -243,7 +531,7 @@ public enum GroupProtocolNegotiationV2 {
                     profile: offered.profile,
                     cipherSuite: offered.cipherSuite
                 )
-                return selection.isStructurallyValid ? selection : nil
+                return selection.isSupportedByProvider ? selection : nil
             }
             .sorted { $0.profile.rawValue < $1.profile.rawValue }
         guard let selection = shared.first else {
@@ -553,6 +841,10 @@ public struct GroupProviderCredentialV2: Codable, Equatable, Identifiable {
     public let signingPublicKey: Data
     public let agreementPublicKey: Data
 
+    var parameters: GroupExperimentalParameters? {
+        GroupExperimentalParameters(digestByteCount: admissionDigest.count)
+    }
+
     public init(
         memberHandle: GroupScopedMemberHandleV2,
         credentialHandle: GroupScopedCredentialHandleV2,
@@ -568,11 +860,11 @@ public struct GroupProviderCredentialV2: Codable, Equatable, Identifiable {
     }
 
     public var isStructurallyValid: Bool {
-        memberHandle.isStructurallyValid
+        guard let parameters else { return false }
+        return memberHandle.isStructurallyValid
             && credentialHandle.isStructurallyValid
-            && admissionDigest.count == 32
-            && SigningKeyPair.isValidPublicKey(signingPublicKey)
-            && AgreementKeyPair.isValidPublicKey(agreementPublicKey)
+            && (try? parameters.signatureAlgorithm.isValidPublicKey(signingPublicKey)) == true
+            && (try? parameters.agreementAlgorithm.isValidPublicKey(agreementPublicKey)) == true
     }
 }
 
@@ -600,16 +892,16 @@ public struct GroupProviderMembershipV2: Codable, Equatable {
     }
 
     public var isStructurallyValid: Bool {
-        epoch > 0
-            && selection.isStructurallyValid
+        guard let parameters = GroupExperimentalParameters(selection: selection) else { return false }
+        return epoch > 0
             && !credentials.isEmpty
             && credentials.count <= NoctweaveGroupArchitectureV2.maximumActiveExperimentalCredentials
             && Set(credentials.map(\.credentialHandle)).count == credentials.count
             && Set(credentials.map(\.memberHandle)).count == credentials.count
             && Set(credentials.map(\.signingPublicKey)).count == credentials.count
             && Set(credentials.map(\.agreementPublicKey)).count == credentials.count
-            && credentials.allSatisfy(\.isStructurallyValid)
-            && membershipDigest.count == 32
+            && credentials.allSatisfy { $0.parameters == parameters && $0.isStructurallyValid }
+            && membershipDigest.count == parameters.digestBytes
     }
 }
 
@@ -644,12 +936,13 @@ public struct GroupCryptoEpochProposalV2: Codable, Equatable {
     }
 
     public var isStructurallyValid: Bool {
-        baseEpoch < UInt64.max
+        guard let parameters = GroupExperimentalParameters(selection: selection) else { return false }
+        return baseEpoch < UInt64.max
             && nextEpoch == baseEpoch + 1
-            && selection.isStructurallyValid
-            && currentMembershipDigest.map { $0.count == 32 } ?? (baseEpoch == 0)
-            && (baseEpoch == 0 ? currentMembershipDigest == nil : currentMembershipDigest != nil)
-            && proposedMembershipDigest.count == 32
+            && (baseEpoch == 0
+                ? currentMembershipDigest == nil
+                : currentMembershipDigest?.count == parameters.digestBytes)
+            && proposedMembershipDigest.count == parameters.digestBytes
             && authorCredentialHandle.isStructurallyValid
     }
 }
@@ -694,8 +987,9 @@ public struct GroupCryptoPreparedEpochV2: Codable, Equatable, Identifiable {
     }
 
     public var providerCommitDigest: Data? {
-        guard !commitBytes.isEmpty else { return nil }
-        return Data(SHA256.hash(data: commitBytes))
+        guard let parameters = GroupExperimentalParameters(selection: proposal.selection),
+              !commitBytes.isEmpty else { return nil }
+        return parameters.digest(commitBytes)
     }
 
     public var isStructurallyValid: Bool {
@@ -731,10 +1025,11 @@ public struct GroupCryptoAcceptedEpochV2: Codable, Equatable {
     }
 
     public var isStructurallyValid: Bool {
-        proposal.isStructurallyValid
-            && providerCommitDigest.count == 32
-            && signedCommitDigest.count == 32
-            && acceptedTranscriptHash.count == 32
+        guard let parameters = GroupExperimentalParameters(selection: proposal.selection) else { return false }
+        return proposal.isStructurallyValid
+            && providerCommitDigest.count == parameters.digestBytes
+            && signedCommitDigest.count == parameters.digestBytes
+            && acceptedTranscriptHash.count == parameters.digestBytes
     }
 }
 

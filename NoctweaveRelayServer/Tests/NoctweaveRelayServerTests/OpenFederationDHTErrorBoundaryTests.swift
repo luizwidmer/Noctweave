@@ -20,10 +20,10 @@ final class OpenFederationDHTErrorBoundaryTests: XCTestCase {
     func testSignatureRuntimeFailureEscapesCacheInsteadOfBecomingPeerRejection() throws {
         var cache = makeCache()
         let record = makeRecord(
-            signature: Data(repeating: 0, count: OQSSignatureVerifier.mlDSA65SignatureBytes)
+            signature: Data(repeating: 0, count: OpenFederationDHTRecord.signatureBytes)
         )
 
-        if OQSSignatureVerifier.shared.isAvailable {
+        if OQSSignatureVerifier.shared.isAvailable(for: .mlDSA87) {
             let result = try cache.ingest([record], now: now)
             XCTAssertTrue(result.accepted.isEmpty)
             guard case .validationFailed(.invalidSignature)? = result.rejected.first?.reason else {
@@ -33,7 +33,7 @@ final class OpenFederationDHTErrorBoundaryTests: XCTestCase {
             XCTAssertThrowsError(try cache.ingest([record], now: now)) { error in
                 XCTAssertEqual(
                     error as? OQSSignatureVerifierError,
-                    .runtimeUnavailable
+                    OQSSignatureVerifier.shared.isAvailable ? .operationUnavailable : .runtimeUnavailable
                 )
             }
         }
@@ -52,7 +52,7 @@ final class OpenFederationDHTErrorBoundaryTests: XCTestCase {
     private func makeRecord(signature: Data) -> OpenFederationDHTRecord {
         let publicKey = Data(
             repeating: 0x42,
-            count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+            count: OpenFederationDHTRecord.signingPublicKeyBytes
         )
         return OpenFederationDHTRecord(
             namespace: OpenFederationDHTRecord.namespace(federationName: "test"),

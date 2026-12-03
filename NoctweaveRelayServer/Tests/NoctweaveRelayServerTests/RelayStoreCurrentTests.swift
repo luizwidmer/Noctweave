@@ -130,7 +130,7 @@ final class RelayStoreCurrentTests: XCTestCase {
         )
         let pinnedKey = Data(
             repeating: 0x44,
-            count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+            count: FederationDirectorySignature.publicKeyBytes
         )
 
         let writer = RelayStore(fileURL: url, temporalBucketSeconds: 0)
@@ -515,7 +515,7 @@ final class RelayStoreCurrentTests: XCTestCase {
         }
     }
 
-    func testCoordinatorPinRequiresExactMLDSA65KeyAndSupportsIPv6StorageKeys() throws {
+    func testCoordinatorPinRequiresExactMLDSA87KeyAndSupportsIPv6StorageKeys() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -534,11 +534,17 @@ final class RelayStoreCurrentTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? RelayStoreError, .invalidCoordinatorPublicKey)
         }
+        XCTAssertThrowsError(try store.pinCoordinatorPublicKey(
+            Data(repeating: 0x81, count: OQSSignatureVerifier.mlDSA65PublicKeyBytes),
+            for: endpoint
+        )) {
+            XCTAssertEqual($0 as? RelayStoreError, .invalidCoordinatorPublicKey)
+        }
         XCTAssertNil(store.pinnedCoordinatorPublicKey(for: endpoint))
 
         let publicKey = Data(
             repeating: 0x82,
-            count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+            count: FederationDirectorySignature.publicKeyBytes
         )
         try store.pinCoordinatorPublicKey(publicKey, for: endpoint)
         let reloaded = RelayStore(fileURL: url)
@@ -553,11 +559,11 @@ final class RelayStoreCurrentTests: XCTestCase {
         )
         let first = Data(
             repeating: 0x41,
-            count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+            count: FederationDirectorySignature.publicKeyBytes
         )
         let second = Data(
             repeating: 0x42,
-            count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+            count: FederationDirectorySignature.publicKeyBytes
         )
         let keys = [first, second]
         let resultLock = NSLock()
@@ -679,7 +685,7 @@ final class RelayStoreCurrentTests: XCTestCase {
         try store.pinCoordinatorPublicKey(
             Data(
                 repeating: 0x61,
-                count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+                count: FederationDirectorySignature.publicKeyBytes
             ),
             for: federationEndpoint
         )

@@ -142,7 +142,7 @@ public struct PendingContactParticipantV2: Codable, Equatable,
         self.createdAt = createdAt
     }
 
-    public static func prepare(
+    package static func prepare(
         relationshipPseudonym: String,
         relay: RelayEndpoint,
         policy: OpaqueRoutePolicyV2 = OpaqueRoutePolicyV2(
@@ -257,7 +257,7 @@ public struct PendingContactParticipantV2: Codable, Equatable,
         (try? isStructurallyValidThrowing) == true
     }
 
-    public func activate(
+    package func activate(
         createdRoute: OpaqueReceiveRouteV2
     ) throws -> PreparedContactParticipantV2 {
         guard try isStructurallyValidThrowing,
@@ -464,7 +464,7 @@ public struct ContactPairingResponderFlowV2 {
         completed = false
     }
 
-    public static func begin(
+    package static func begin(
         invitation: ContactPairingInvitationV2,
         participant: PreparedContactParticipantV2,
         at date: Date
@@ -596,7 +596,7 @@ public struct ContactPairingOffererFlowV2 {
         completed = false
     }
 
-    public static func begin(
+    package static func begin(
         pendingOffer: inout PendingRendezvousOfferV2,
         invitation: ContactPairingInvitationV2,
         participant: PreparedContactParticipantV2,
@@ -689,7 +689,7 @@ public struct ContactPairingOffererFlowV2 {
 }
 
 public enum ContactPairingHandshakeV2 {
-    public static func makeOffer(
+    package static func makeOffer(
         createdAt: Date,
         expiresAt: Date
     ) throws -> (

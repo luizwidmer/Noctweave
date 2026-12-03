@@ -6,8 +6,8 @@ final class PersonaScopeFreshnessTests: XCTestCase {
     private let origin = Date(timeIntervalSince1970: 1_910_000_000)
 
     func testPersonaRejectsCredentialReuseAcrossGroupsTransactionally() throws {
-        let signingKey = try SigningKeyPair.generate()
-        let agreementKey = try AgreementKeyPair.generate()
+        let signingKey = try GroupSigningKeyPairV2.generate()
+        let agreementKey = try GroupAgreementKeyPairV2.generate()
         let memberHandle = GroupScopedMemberHandleV2.generate()
         let credentialHandle = GroupScopedCredentialHandleV2.generate()
         let first = try makeGroupRuntime(
@@ -38,8 +38,8 @@ final class PersonaScopeFreshnessTests: XCTestCase {
         let relationship = try makeRelationship()
         let authority = relationship.localIdentity.relationshipAuthority
         let runtime = try makeGroupRuntime(
-            signingKey: authority.signingKey,
-            agreementKey: authority.agreementKey
+            signingKey: GroupSigningKeyPairV2(archived: authority.signingKey),
+            agreementKey: GroupAgreementKeyPairV2(archived: authority.agreementKey)
         )
         XCTAssertTrue(relationship.isStructurallyValid)
         XCTAssertTrue(runtime.isStructurallyValid)
@@ -86,8 +86,8 @@ final class PersonaScopeFreshnessTests: XCTestCase {
         let relationship = try makeRelationship()
         let authority = relationship.localIdentity.relationshipAuthority
         let runtime = try makeGroupRuntime(
-            signingKey: authority.signingKey,
-            agreementKey: authority.agreementKey
+            signingKey: GroupSigningKeyPairV2(archived: authority.signingKey),
+            agreementKey: GroupAgreementKeyPairV2(archived: authority.agreementKey)
         )
 
         var state = try ClientState(displayName: "First", createdAt: origin)
@@ -123,7 +123,7 @@ final class PersonaScopeFreshnessTests: XCTestCase {
         let runtime = try makeGroupRuntime()
         let pending = try PendingGroupAdmissionV2.prepare(
             groupID: UUID(),
-            invitationBindingDigest: Data(repeating: 0x31, count: 32),
+            invitationBindingDigest: Data(repeating: 0x31, count: GroupExperimentalParameters.active.digestBytes),
             relay: RelayEndpoint(
                 host: "relay.example", port: 443,
                 useTLS: true, transport: .websocket
@@ -230,11 +230,11 @@ final class PersonaScopeFreshnessTests: XCTestCase {
         groupId: UUID = UUID(),
         memberHandle: GroupScopedMemberHandleV2 = .generate(),
         credentialHandle: GroupScopedCredentialHandleV2 = .generate(),
-        signingKey suppliedSigningKey: SigningKeyPair? = nil,
-        agreementKey suppliedAgreementKey: AgreementKeyPair? = nil
+        signingKey suppliedSigningKey: GroupSigningKeyPairV2? = nil,
+        agreementKey suppliedAgreementKey: GroupAgreementKeyPairV2? = nil
     ) throws -> GroupRuntimeRecord {
-        let signingKey = try suppliedSigningKey ?? SigningKeyPair.generate()
-        let agreementKey = try suppliedAgreementKey ?? AgreementKeyPair.generate()
+        let signingKey = try suppliedSigningKey ?? GroupSigningKeyPairV2.generate()
+        let agreementKey = try suppliedAgreementKey ?? GroupAgreementKeyPairV2.generate()
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupId,
             memberHandle: memberHandle,
@@ -261,7 +261,9 @@ final class PersonaScopeFreshnessTests: XCTestCase {
             role: .owner,
             addedEpoch: 1
         )
-        let provider = NoctweavePQGroupExperimentalProviderV2()
+        let provider = NoctweavePQGroupExperimentalProviderV2(
+            parameters: try XCTUnwrap(GroupExperimentalParameters(selection: signingKey.selection))
+        )
         let membership = try provider.membership(
             groupId: groupId,
             epoch: 1,

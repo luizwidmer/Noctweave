@@ -92,7 +92,7 @@ final class RelayStore {
     private var attachments: [String: [AttachmentRecord]] = [:]
     private var federationNodes: [String: FederationNodeRecord] = [:]
     private var coordinatorPinnedPublicKeys: [String: Data] = [:]
-    private var noctwebNamespaceLedger = NoctwebNamespaceLedgerV1()
+    private var noctwebNamespaceLedger = NoctwebNamespaceLedgerV2()
     private var openFederationDHTCache = OpenFederationDHTCandidateCache(
         configuration: OpenFederationDHTDiscoveryConfiguration(isEnabled: false)
     )
@@ -756,7 +756,7 @@ final class RelayStore {
     }
 
     func claimNoctwebNamespace(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         now: Date = Date()
     ) throws {
         try performSync {
@@ -765,8 +765,8 @@ final class RelayStore {
     }
 
     func rotateNoctwebNamespace(
-        _ rotation: RelayIdentityRotationV1,
-        to newIdentity: SignedRelayIdentityClaimV1,
+        _ rotation: RelayIdentityRotationV2,
+        to newIdentity: SignedRelayIdentityClaimV2,
         now: Date = Date()
     ) throws {
         try performSync {
@@ -787,7 +787,7 @@ final class RelayStore {
     }
 
     func releaseNoctwebNamespace(
-        _ release: NoctwebNamespaceReleaseV1,
+        _ release: NoctwebNamespaceReleaseV2,
         now: Date = Date()
     ) throws {
         try performSync {
@@ -805,7 +805,7 @@ final class RelayStore {
 
     func noctwebNamespaceRecord(
         for suffix: NoctwebRelaySuffixV1
-    ) -> NoctwebNamespaceRecordV1? {
+    ) -> NoctwebNamespaceRecordV2? {
         performSync {
             noctwebNamespaceLedger.record(for: suffix)
         }
@@ -813,7 +813,7 @@ final class RelayStore {
 
     func noctwebNamespaceRecords(
         at now: Date = Date()
-    ) -> [NoctwebNamespaceRecordV1] {
+    ) -> [NoctwebNamespaceRecordV2] {
         performSync {
             noctwebNamespaceLedger.snapshotRecords(at: now)
         }
@@ -921,7 +921,7 @@ final class RelayStore {
     func pinCoordinatorPublicKey(_ key: Data, for endpoint: RelayEndpoint) throws {
         try performSync {
             guard endpoint.isStructurallyValid,
-                  key.count == OQSSignatureVerifier.mlDSA65PublicKeyBytes else {
+                  key.count == FederationDirectorySignature.publicKeyBytes else {
                 throw RelayStoreError.invalidCoordinatorPublicKey
             }
             let storageKey = federationNodeKey(endpoint)
@@ -1077,11 +1077,11 @@ final class RelayStore {
     }
 
     private func claimNoctwebNamespaceLocked(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         now: Date
     ) throws {
         guard let suffix = identity.claim.noctwebSuffix else {
-            throw NoctwebNamespaceLedgerErrorV1.invalidClaim
+            throw NoctwebNamespaceLedgerErrorV2.invalidClaim
         }
         if noctwebNamespaceLedger.record(for: suffix)?.activeIdentityClaim
             == identity {
@@ -1780,7 +1780,7 @@ private struct RelayStoreSnapshot: Codable {
                 <= RelayStoreCurrentLimits.maximumCoordinatorPinnedPublicKeys,
               coordinatorPinnedPublicKeys.allSatisfy({ key, publicKey in
                   isCanonicalFederationNodeStorageKey(key)
-                      && publicKey.count == OQSSignatureVerifier.mlDSA65PublicKeyBytes
+                      && publicKey.count == FederationDirectorySignature.publicKeyBytes
               }) else {
             return false
         }

@@ -3,6 +3,7 @@ import Foundation
 
 enum NoctwebPublisherSurfaceError: Error, Equatable {
     case invalidHostSigningPublicKey
+    case invalidRelaySigningPublicKey
     case invalidOperatorSuffix
 }
 
@@ -13,6 +14,8 @@ struct NoctwebPublisherResponse: Equatable {
     let headers: [String: String]
 }
 
+private final class NoctwebPublisherAssetLocator {}
+
 struct NoctwebPublisherSurface {
     let relayNamespaceID: String
     let relaySuffix: String
@@ -21,8 +24,11 @@ struct NoctwebPublisherSurface {
     private let hostSigningPublicKey: Data
     private let configBody: Data
 
-    init(hostSigningPublicKey: Data, operatorSuffix: String?) throws {
-        guard hostSigningPublicKey.count == 32 else {
+    init(hostSigningPublicKey: Data, relaySigningPublicKey: Data, operatorSuffix: String?) throws {
+        guard relaySigningPublicKey.count == RelayIdentityV2.signingPublicKeyBytes else {
+            throw NoctwebPublisherSurfaceError.invalidRelaySigningPublicKey
+        }
+        guard hostSigningPublicKey.count == NoctweaveNetHostingReceiptV2.publicKeyBytes else {
             throw NoctwebPublisherSurfaceError.invalidHostSigningPublicKey
         }
         self.hostSigningPublicKey = hostSigningPublicKey
@@ -44,11 +50,12 @@ struct NoctwebPublisherSurface {
         }
 
         let config = Config(
-            version: 1,
+            version: 3,
             relayNamespaceID: relayNamespaceID,
             relaySuffix: relaySuffix,
             usesCustomSuffix: usesCustomSuffix,
             hostSigningPublicKey: hostSigningPublicKey.base64EncodedString(),
+            relaySigningPublicKey: relaySigningPublicKey.base64EncodedString(),
             hostModule: "nw.net-host",
             hostModuleVersion: 1,
             maximumObjectBytes: NoctweaveNetLimits.maximumHostObjectBytes,
@@ -72,6 +79,8 @@ struct NoctwebPublisherSurface {
             || path == "/noctweb/"
             || path == "/noctweb/assets/app.css"
             || path == "/noctweb/assets/app.js"
+            || path == "/noctweb/assets/noctweave_oqs.js"
+            || path == "/noctweb/assets/noctweave_oqs.wasm"
             || path == "/noctweb/config.json"
         guard knownPath else {
             return Self.makeResponse(
@@ -119,6 +128,27 @@ struct NoctwebPublisherSurface {
                 body: Data(Self.javascript.utf8),
                 headers: Self.assetHeaders
             )
+        case "/noctweb/assets/noctweave_oqs.js", "/noctweb/assets/noctweave_oqs.wasm":
+            let isWasm = path.hasSuffix(".wasm")
+            let extensionName = isWasm ? "wasm" : "js"
+            guard let asset = Self.verifierBundle?.url(
+                forResource: "noctweave_oqs",
+                withExtension: extensionName,
+                subdirectory: "NoctwebOQS"
+            ), let body = try? Data(contentsOf: asset, options: [.mappedIfSafe]) else {
+                return Self.makeResponse(
+                    statusCode: 503,
+                    contentType: "application/json; charset=utf-8",
+                    body: Data(#"{"error":"Hosting receipt verification is unavailable"}"#.utf8),
+                    headers: Self.apiHeaders
+                )
+            }
+            return Self.makeResponse(
+                statusCode: 200,
+                contentType: isWasm ? "application/wasm" : "text/javascript; charset=utf-8",
+                body: body,
+                headers: Self.assetHeaders
+            )
         case "/noctweb/config.json":
             return Self.makeResponse(
                 statusCode: 200,
@@ -130,6 +160,30 @@ struct NoctwebPublisherSurface {
             return nil
         }
     }
+
+    private static let verifierBundle: Bundle? = {
+        #if os(macOS)
+        let name = "NoctweaveRelayServer_NoctweaveRelayServer.bundle"
+        #else
+        let name = "NoctweaveRelayServer_NoctweaveRelayServer.resources"
+        #endif
+        var roots = [
+            Bundle.main.resourceURL,
+            Bundle(for: NoctwebPublisherAssetLocator.self).resourceURL,
+            Bundle.main.bundleURL
+        ]
+        #if DEBUG
+        if let testResources = ProcessInfo.processInfo.environment["PACKAGE_RESOURCE_BUNDLE_PATH"] {
+            roots.insert(URL(fileURLWithPath: testResources, isDirectory: true), at: 0)
+        }
+        #endif
+        for root in roots.compactMap({ $0 }) {
+            if let bundle = Bundle(url: root.appendingPathComponent(name, isDirectory: true)) {
+                return bundle
+            }
+        }
+        return nil
+    }()
 
     static func canonicalOperatorSuffix(_ value: String) throws -> String {
         let candidate = value.hasPrefix(".") ? String(value.dropFirst()) : value
@@ -171,6 +225,7 @@ struct NoctwebPublisherSurface {
         let relaySuffix: String
         let usesCustomSuffix: Bool
         let hostSigningPublicKey: String
+        let relaySigningPublicKey: String
         let hostModule: String
         let hostModuleVersion: Int
         let maximumObjectBytes: Int
@@ -180,7 +235,7 @@ struct NoctwebPublisherSurface {
 
     private static let publisherCSP = [
         "default-src 'none'",
-        "script-src 'self'",
+        "script-src 'self' 'wasm-unsafe-eval'",
         "style-src 'self' data:",
         "img-src 'self' data: blob:",
         "connect-src 'self'",
@@ -750,18 +805,24 @@ struct NoctwebPublisherSurface {
     private static let javascript = #"""
     "use strict";
     (() => {
-      const CAPSULE_PROFILE = "noctweb-hosted-capsule-v1";
-      const PROTOCOL_VERSION = "noctweb-lab-v3";
-      const SIGNED_HEAD_DOMAIN = "org.noctweave.noctweb/signed-head/v3";
-      const HEAD_HASH_DOMAIN = "org.noctweave.noctweb/head-hash/v1";
-      const PUBLISHER_ID_DOMAIN = "org.noctweave.noctweb/publisher-id/v1";
+      const CAPSULE_PROFILE = "noctweb-hosted-capsule-v2";
+      const PROTOCOL_VERSION = "noctweb-lab-v4";
+      const SIGNED_HEAD_DOMAIN = "org.noctweave.noctweb/signed-head/v4";
+      const HEAD_HASH_DOMAIN = "org.noctweave.noctweb/head-hash/v2";
+      const PUBLISHER_ID_DOMAIN = "org.noctweave.noctweb/capsule-publisher-id/v2";
+      const SIGNATURE_ALGORITHM = "ML-DSA-87";
+      const PUBLISHER_PUBLIC_BYTES = 2592;
+      const PUBLISHER_PRIVATE_BYTES = 4896;
+      const PUBLISHER_SIGNATURE_BYTES = 4627;
+      const NAME_BINDING_DOMAIN = "Noctweave/NetHostNameBinding/v2";
+      const NAME_RESOLUTION_DOMAIN = "Noctweave/NoctwebHostNameResolution/v3";
       const RELEASE_DOMAIN = "org.noctweave.net/host-release/v1";
-      const DB_NAME = "noctweb-publisher-v1";
+      const DB_NAME = "noctweb-publisher-v2";
       const DB_VERSION = 2;
       const PROJECT_KEY = "current";
       const VAULT_ITERATIONS = 600000;
       const VAULT_AAD = new TextEncoder().encode("noctweb-publisher-vault-v2");
-      const IDENTITY_AAD = new TextEncoder().encode("noctweb-publisher-identity-v2");
+      const IDENTITY_AAD = new TextEncoder().encode("noctweb-publisher-identity-v3");
       const MAX_TRACKED_HOSTED_COPIES = 64;
       const encoder = new TextEncoder();
       const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -908,10 +969,13 @@ struct NoctwebPublisherSurface {
         });
         if (!response.ok) throw new Error("Relay configuration is unavailable.");
         const value = await response.json();
-        if (value.version !== 1 || value.hostModule !== "nw.net-host" ||
+        if (value.version !== 3 || value.hostModule !== "nw.net-host" ||
             value.hostModuleVersion !== 1 || !/^sha256:[0-9a-f]{64}$/u.test(value.relayNamespaceID) ||
             !/^[a-z0-9][a-z0-9-]{0,31}$/u.test(value.relaySuffix) ||
-            typeof value.hostSigningPublicKey !== "string") {
+            typeof value.hostSigningPublicKey !== "string" ||
+            decodeBoundedBase64(value.hostSigningPublicKey, PUBLISHER_PUBLIC_BYTES).byteLength !== PUBLISHER_PUBLIC_BYTES ||
+            typeof value.relaySigningPublicKey !== "string" ||
+            decodeBoundedBase64(value.relaySigningPublicKey, PUBLISHER_PUBLIC_BYTES).byteLength !== PUBLISHER_PUBLIC_BYTES) {
           throw new Error("Relay configuration is invalid.");
         }
         return value;
@@ -1109,35 +1173,28 @@ struct NoctwebPublisherSurface {
             const record = await openVaultJSON(
               vaultState.identityEnvelope, vaultKey, IDENTITY_AAD
             );
-            if (record?.publicationID !== publicationID) {
-              throw new Error("Publisher identity does not match this workspace.");
+            if (record?.version !== 2 || record.algorithm !== SIGNATURE_ALGORITHM ||
+                record.publicationID !== publicationID) {
+              throw new Error("Expected a fresh ML-DSA-87 publisher identity for this workspace.");
             }
-            privateBytes = decodeBoundedBase64(record.privateKey, 256);
+            privateBytes = decodeBoundedBase64(record.privateKey, PUBLISHER_PRIVATE_BYTES);
             releaseBytes = decodeBoundedBase64(record.releaseKey, 32);
-            publicBytes = decodeBoundedBase64(record.publicKey, 32);
+            publicBytes = decodeBoundedBase64(record.publicKey, PUBLISHER_PUBLIC_BYTES);
             publisherID = record.publisherID;
             record.privateKey = "";
             record.releaseKey = "";
           } else {
-            // Export only once into short-lived buffers for password-wrapped
-            // persistence, then use non-extractable keys for the live session.
-            const signingKeys = await crypto.subtle.generateKey(
-              { name: "Ed25519" }, true, ["sign", "verify"]
-            );
+            const signingKeys = await generatePublisherKeyPair();
+            privateBytes = signingKeys.privateBytes;
+            publicBytes = signingKeys.publicBytes;
             const releaseKey = await crypto.subtle.generateKey(
               { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]
             );
-            privateBytes = new Uint8Array(await crypto.subtle.exportKey(
-              "pkcs8", signingKeys.privateKey
-            ));
-            releaseBytes = new Uint8Array(await crypto.subtle.exportKey(
-              "raw", releaseKey
-            ));
-            publicBytes = new Uint8Array(await crypto.subtle.exportKey(
-              "raw", signingKeys.publicKey
-            ));
+            releaseBytes = new Uint8Array(await crypto.subtle.exportKey("raw", releaseKey));
             publisherID = await makePublisherID(publicBytes);
             vaultState.identityEnvelope = await sealVaultJSON({
+              version: 2,
+              algorithm: SIGNATURE_ALGORITHM,
               publicationID,
               privateKey: toBase64(privateBytes),
               releaseKey: toBase64(releaseBytes),
@@ -1146,35 +1203,46 @@ struct NoctwebPublisherSurface {
             }, vaultKey, IDENTITY_AAD);
             await persistVault();
           }
-          if (privateBytes.length === 0 || releaseBytes.length !== 32
-              || publicBytes.length !== 32
-              || publisherID !== await makePublisherID(publicBytes)) {
+          if (privateBytes.length !== PUBLISHER_PRIVATE_BYTES || releaseBytes.length !== 32 ||
+              publicBytes.length !== PUBLISHER_PUBLIC_BYTES ||
+              publisherID !== await makePublisherID(publicBytes)) {
             throw new Error("Publisher identity is invalid.");
           }
-          const privateKey = await crypto.subtle.importKey(
-            "pkcs8", privateBytes, { name: "Ed25519" }, false, ["sign"]
-          );
-          const publicKey = await crypto.subtle.importKey(
-            "raw", publicBytes, { name: "Ed25519" }, false, ["verify"]
-          );
-          const challenge = encoder.encode("noctweb-publisher identity check");
-          const signature = await crypto.subtle.sign("Ed25519", privateKey, challenge);
-          if (!await crypto.subtle.verify("Ed25519", publicKey, signature, challenge)) {
+          const challenge = encoder.encode("noctweb-publisher/ML-DSA-87/identity-check/v2");
+          const proof = await signPostQuantum(challenge, privateBytes);
+          if (!await verifyPostQuantumSignature(challenge, proof, publicBytes)) {
             throw new Error("Publisher signing key does not match its public key.");
           }
           const releaseVaultKey = await crypto.subtle.importKey(
             "raw", releaseBytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]
           );
-          if (privateKey.extractable || releaseVaultKey.extractable) {
-            throw new Error("Publisher keys must be non-extractable while in use.");
-          }
-          return {
-            publicationID, privateKey, publicKey: publicBytes.buffer.slice(0),
-            publisherID, releaseVaultKey
-          };
+          return { publicationID, publicKey: publicBytes, publisherID, releaseVaultKey };
         } finally {
           privateBytes?.fill(0);
           releaseBytes?.fill(0);
+        }
+      }
+
+      async function signPublisher(message) {
+        if (!identity || !vaultState?.identityEnvelope || !vaultKey) {
+          throw new Error("Unlock the publisher vault before signing.");
+        }
+        const record = await openVaultJSON(vaultState.identityEnvelope, vaultKey, IDENTITY_AAD);
+        let privateBytes;
+        try {
+          if (record?.version !== 2 || record.algorithm !== SIGNATURE_ALGORITHM ||
+              record.publicationID !== identity.publicationID ||
+              record.publisherID !== identity.publisherID) {
+            throw new Error("Publisher identity is invalid.");
+          }
+          privateBytes = decodeBoundedBase64(record.privateKey, PUBLISHER_PRIVATE_BYTES);
+          return await signPostQuantum(message, privateBytes);
+        } finally {
+          if (record && typeof record === "object") {
+            record.privateKey = "";
+            record.releaseKey = "";
+          }
+          privateBytes?.fill(0);
         }
       }
 
@@ -1263,7 +1331,7 @@ struct NoctwebPublisherSurface {
           }
         };
         const encodedObject = encoder.encode(canonicalJSON(object));
-        const capsuleObjectID = `sha256:${hex(await sha256(encodedObject))}`;
+        const capsuleObjectID = `sha384:${hex(await sha384(encodedObject))}`;
         const claims = {
           protocolVersion: PROTOCOL_VERSION,
           publicationID,
@@ -1278,11 +1346,7 @@ struct NoctwebPublisherSurface {
           issuedAtMilliseconds: Date.now()
         };
         const signaturePayload = publisherHeadPayload(claims);
-        const signature = new Uint8Array(await crypto.subtle.sign(
-          { name: "Ed25519" },
-          identity.privateKey,
-          signaturePayload
-        ));
+        const signature = await signPublisher(signaturePayload);
         const head = { claims, signature: toBase64(signature) };
         const headID = await publisherHeadID(signaturePayload, signature);
         const envelopeBytes = encoder.encode(canonicalJSON({
@@ -1311,8 +1375,8 @@ struct NoctwebPublisherSurface {
         const receipt = relayResponse.body?.receipt;
         await verifyHostingReceipt(receipt, objectID, envelopeBytes.byteLength);
         try {
-          const bindingResponse = await relayRequest("bind", {
-            version: 1,
+          const binding = {
+            version: 2,
             relaySuffix: `.${config.relaySuffix}`,
             siteLabel: canonicalSiteLabel(project.siteLabel),
             objectID,
@@ -1320,9 +1384,18 @@ struct NoctwebPublisherSurface {
             headID,
             revision,
             previousObjectID,
-            idempotencyKey: toBase64(randomBytes(32))
+            idempotencyKey: toBase64(randomBytes(32)),
+            publisherSigningPublicKey: toBase64(publicKey),
+            hostSigningKeyDigest: toBase64(await sha384(fromBase64(config.hostSigningPublicKey))),
+            signatureAlgorithm: SIGNATURE_ALGORITHM
+          };
+          const proof = await signPublisher(
+            domainPayload(NAME_BINDING_DOMAIN, encoder.encode(canonicalJSON(binding)))
+          );
+          const bindingResponse = await relayRequest("bind", {
+            ...binding, signature: toBase64(proof)
           }, password);
-          verifyNameBinding(bindingResponse.body?.nameResolution, {
+          await verifyNameBinding(bindingResponse.body?.nameResolution, {
             relaySuffix: `.${config.relaySuffix}`,
             siteLabel: canonicalSiteLabel(project.siteLabel),
             objectID,
@@ -1502,7 +1575,7 @@ struct NoctwebPublisherSurface {
         }
         const encodedObject = fromBase64(envelope.encodedObject);
         const decodedObject = JSON.parse(decoder.decode(encodedObject));
-        const objectID = `sha256:${hex(await sha256(encodedObject))}`;
+        const objectID = `sha384:${hex(await sha384(encodedObject))}`;
         if (canonicalJSON(decodedObject) !== canonicalJSON(object) ||
             encoder.encode(canonicalJSON(decodedObject)).byteLength !== encodedObject.byteLength ||
             canonicalJSON(decodedObject) !== decoder.decode(encodedObject) ||
@@ -1510,25 +1583,18 @@ struct NoctwebPublisherSurface {
             claims.publicationID !== object.publicationID ||
             claims.address !== object.address ||
             claims.publisherID !== object.publisherID ||
-            claims.revision !== object.revision) {
+            claims.revision !== object.revision ||
+            (object.previousObjectID !== undefined && !/^sha384:[0-9a-f]{96}$/u.test(object.previousObjectID))) {
           throw new Error("Hosted capsule does not match its canonical object.");
         }
-        const publicKeyBytes = fromBase64(claims.publisherPublicKey);
-        if (publicKeyBytes.byteLength !== 32 ||
+        const publicKeyBytes = decodeBoundedBase64(claims.publisherPublicKey, PUBLISHER_PUBLIC_BYTES);
+        if (publicKeyBytes.byteLength !== PUBLISHER_PUBLIC_BYTES ||
             await makePublisherID(publicKeyBytes) !== claims.publisherID) {
           throw new Error("Publisher identity verification failed.");
         }
-        const publicKey = await crypto.subtle.importKey(
-          "raw", publicKeyBytes, { name: "Ed25519" }, false, ["verify"]
-        );
         const signaturePayload = publisherHeadPayload(claims);
-        const signature = fromBase64(envelope.head.signature);
-        const verified = await crypto.subtle.verify(
-          { name: "Ed25519" },
-          publicKey,
-          signature,
-          signaturePayload
-        );
+        const signature = decodeBoundedBase64(envelope.head.signature, PUBLISHER_SIGNATURE_BYTES);
+        const verified = await verifyPostQuantumSignature(signaturePayload, signature, publicKeyBytes);
         if (!verified) throw new Error("Publisher signature verification failed.");
         if (await publisherHeadID(signaturePayload, signature) !== envelope.headID) {
           throw new Error("Publisher head identifier verification failed.");
@@ -1549,12 +1615,18 @@ struct NoctwebPublisherSurface {
         return mapped;
       }
 
+      let receiptVerifier;
       async function verifyHostingReceipt(receipt, objectID, byteCount) {
-        if (!receipt || !/^[0-9a-f]{64}$/u.test(objectID) ||
+        const fields = [
+          "byteCount", "expiresAt", "objectID", "signature", "signatureAlgorithm",
+          "signingPublicKey", "storedAt", "version"
+        ];
+        if (!receipt || Object.keys(receipt).sort().join(",") !== fields.join(",") ||
+            !/^[0-9a-f]{64}$/u.test(objectID) ||
             !Number.isSafeInteger(byteCount) || byteCount < 1 ||
             byteCount > config.maximumObjectBytes ||
             receipt.objectID !== objectID || receipt.byteCount !== byteCount ||
-            receipt.signatureAlgorithm !== "Ed25519" ||
+            receipt.version !== 2 || receipt.signatureAlgorithm !== "ML-DSA-87" ||
             receipt.signingPublicKey !== config.hostSigningPublicKey) {
           throw new Error("Hosting receipt does not match this relay or object.");
         }
@@ -1563,43 +1635,126 @@ struct NoctwebPublisherSurface {
         if (expires <= stored || expires - stored > config.maximumRetentionSeconds) {
           throw new Error("Hosting receipt retention is invalid.");
         }
-        const key = await crypto.subtle.importKey(
-          "raw",
-          fromBase64(receipt.signingPublicKey),
-          { name: "Ed25519" },
-          false,
-          ["verify"]
-        );
+        const publicKey = fromBase64(receipt.signingPublicKey);
+        const signature = fromBase64(receipt.signature);
+        if (publicKey.byteLength !== 2592 || signature.byteLength !== 4627) {
+          throw new Error("Hosting receipt key or signature length is invalid.");
+        }
         const message = concatenate(
-          encoder.encode("org.noctweave.net/hosting-receipt/v1"),
+          encoder.encode("org.noctweave.net/hosting-receipt/v2"),
           Uint8Array.of(0),
           encoder.encode(objectID),
           uint64(byteCount),
           uint64(stored),
-          uint64(expires)
+          uint64(expires),
+          publicKey
         );
-        const valid = await crypto.subtle.verify(
-          { name: "Ed25519" },
-          key,
-          fromBase64(receipt.signature),
-          message
-        );
-        if (!valid) throw new Error("Hosting receipt signature verification failed.");
+        if (!await verifyPostQuantumSignature(message, signature, publicKey)) {
+          throw new Error("Hosting receipt signature verification failed.");
+        }
       }
 
-      function verifyNameBinding(resolution, expected) {
-        if (!resolution ||
-            resolution.version !== 1 ||
-            !/^nwr1[0-9a-f]{64}$/u.test(resolution.relayID) ||
+      async function signatureProvider() {
+        receiptVerifier ??= import("/noctweb/assets/noctweave_oqs.js")
+          .then(({ default: factory }) => factory())
+          .then((module) => {
+            if (module._noctweave_oqs_init_profile(1) !== 0) {
+              throw new Error("ML-DSA-87 is unavailable.");
+            }
+            return module;
+          });
+        return receiptVerifier;
+      }
+
+      async function withSignatureMemory(buffers, operation) {
+        const module = await signatureProvider();
+        const regions = [];
+        try {
+          for (const buffer of buffers) {
+            const length = typeof buffer === "number" ? buffer : buffer.byteLength;
+            const pointer = module._malloc(length);
+            if (!pointer) throw new Error("Could not allocate ML-DSA-87 workspace.");
+            regions.push([pointer, length]);
+            if (typeof buffer !== "number") module.HEAPU8.set(buffer, pointer);
+          }
+          return operation(module, ...regions.map(([pointer]) => pointer));
+        } finally {
+          for (const [pointer, length] of regions) {
+            module.HEAPU8.fill(0, pointer, pointer + length);
+            module._free(pointer);
+          }
+        }
+      }
+
+      async function generatePublisherKeyPair() {
+        return withSignatureMemory(
+          [PUBLISHER_PUBLIC_BYTES, PUBLISHER_PRIVATE_BYTES],
+          (module, publicPtr, privatePtr) => {
+            if (module._noctweave_sig_keypair(publicPtr, privatePtr) !== 0) {
+              throw new Error("ML-DSA-87 publisher key generation failed.");
+            }
+            return {
+              publicBytes: module.HEAPU8.slice(publicPtr, publicPtr + PUBLISHER_PUBLIC_BYTES),
+              privateBytes: module.HEAPU8.slice(privatePtr, privatePtr + PUBLISHER_PRIVATE_BYTES)
+            };
+          }
+        );
+      }
+
+      async function signPostQuantum(message, privateKey) {
+        if (privateKey.byteLength !== PUBLISHER_PRIVATE_BYTES) {
+          throw new Error("ML-DSA-87 publisher private key is invalid.");
+        }
+        return withSignatureMemory(
+          [message, privateKey, PUBLISHER_SIGNATURE_BYTES, 4],
+          (module, messagePtr, privatePtr, signaturePtr, lengthPtr) => {
+            new DataView(module.HEAPU8.buffer, lengthPtr, 4)
+              .setUint32(0, PUBLISHER_SIGNATURE_BYTES, true);
+            const status = module._noctweave_sig_sign(
+              signaturePtr, lengthPtr, messagePtr, message.byteLength, privatePtr, privateKey.byteLength
+            );
+            const size = new DataView(module.HEAPU8.buffer, lengthPtr, 4).getUint32(0, true);
+            if (status !== 0 || size !== PUBLISHER_SIGNATURE_BYTES) {
+              throw new Error("ML-DSA-87 publisher signature failed.");
+            }
+            return module.HEAPU8.slice(signaturePtr, signaturePtr + PUBLISHER_SIGNATURE_BYTES);
+          }
+        );
+      }
+
+      async function verifyPostQuantumSignature(message, signature, publicKey) {
+        if (publicKey.byteLength !== PUBLISHER_PUBLIC_BYTES ||
+            signature.byteLength !== PUBLISHER_SIGNATURE_BYTES) return false;
+        return withSignatureMemory([message, signature, publicKey], (module, messagePtr, signaturePtr, keyPtr) =>
+          module._noctweave_sig_verify(
+            messagePtr, message.byteLength, signaturePtr, signature.byteLength, keyPtr, publicKey.byteLength
+          ) === 0
+        );
+      }
+
+      async function verifyNameBinding(resolution, expected) {
+        const fields = ["expiresAt", "headID", "objectID", "publisherID", "relayID", "relaySuffix",
+          "revision", "signature", "signatureAlgorithm", "siteLabel", "updatedAt", "version"];
+        const relayPublicKey = decodeBoundedBase64(config.relaySigningPublicKey, PUBLISHER_PUBLIC_BYTES);
+        if (!resolution || Object.keys(resolution).sort().join(",") !== fields.join(",") ||
+            resolution.version !== 3 || resolution.relayID !== `nwr2${hex(await sha384(relayPublicKey))}` ||
             resolution.relaySuffix !== expected.relaySuffix ||
-            resolution.siteLabel !== expected.siteLabel ||
-            resolution.objectID !== expected.objectID ||
-            resolution.publisherID !== expected.publisherID ||
-            resolution.headID !== expected.headID ||
-            resolution.revision !== expected.revision ||
-            resolution.signatureAlgorithm !== "ML-DSA-65" ||
-            typeof resolution.signature !== "string") {
+            resolution.siteLabel !== expected.siteLabel || resolution.objectID !== expected.objectID ||
+            resolution.publisherID !== expected.publisherID || resolution.headID !== expected.headID ||
+            resolution.revision !== expected.revision || resolution.signatureAlgorithm !== SIGNATURE_ALGORITHM) {
           throw new Error("Relay returned an invalid signed name binding.");
+        }
+        const { signature, ...unsigned } = resolution;
+        const updated = Date.parse(unsigned.updatedAt);
+        const expires = Date.parse(unsigned.expiresAt);
+        if (!Number.isFinite(updated) || !Number.isFinite(expires) ||
+            expires <= updated || expires - updated > 300000 || expires < Date.now() - 300000 ||
+            !await verifyPostQuantumSignature(
+              domainPayload(NAME_RESOLUTION_DOMAIN, encoder.encode(canonicalJSON(unsigned))),
+              decodeBoundedBase64(signature, PUBLISHER_SIGNATURE_BYTES),
+              relayPublicKey
+            )) {
+          throw new Error("Relay name resolution signature verification failed.");
         }
       }
 
@@ -1681,7 +1836,7 @@ struct NoctwebPublisherSurface {
       }
 
       async function makePublisherID(publicKey) {
-        return `nwpub1_${hex(await sha256(domainPayload(PUBLISHER_ID_DOMAIN, publicKey)))}`;
+        return `nwpub2_${hex(await sha384(domainPayload(PUBLISHER_ID_DOMAIN, publicKey)))}`;
       }
 
       async function protectReleaseCapability(capability) {
@@ -2024,19 +2179,24 @@ struct NoctwebPublisherSurface {
       }
 
       function publisherHeadPayload(claims) {
+        const digest = /^sha384:[0-9a-f]{96}$/u;
+        if (claims.protocolVersion !== PROTOCOL_VERSION || !digest.test(claims.objectID) ||
+            (claims.previousHeadID !== undefined && !digest.test(claims.previousHeadID))) {
+          throw new Error("Invalid ML-DSA-87 publisher head.");
+        }
         const previousHead = claims.previousHeadID
           ? concatenate(Uint8Array.of(1), transcriptField(claims.previousHeadID, 128))
           : Uint8Array.of(0);
         return concatenate(
           transcriptField(SIGNED_HEAD_DOMAIN, 64),
-          Uint8Array.of(1),
+          Uint8Array.of(2),
           transcriptField(claims.protocolVersion, 64),
           transcriptField(claims.publicationID, 64),
           transcriptField(claims.address, 2048),
           transcriptField(claims.relayNamespaceID, 80),
           transcriptField(claims.routeDirective, 32),
           transcriptField(claims.publisherID, 128),
-          transcriptField(fromBase64(claims.publisherPublicKey), 32),
+          transcriptField(decodeBoundedBase64(claims.publisherPublicKey, PUBLISHER_PUBLIC_BYTES), PUBLISHER_PUBLIC_BYTES),
           transcriptField(claims.objectID, 128),
           uint64(claims.revision),
           previousHead,
@@ -2045,7 +2205,7 @@ struct NoctwebPublisherSurface {
       }
 
       async function publisherHeadID(signaturePayload, signature) {
-        return `sha256:${hex(await sha256(concatenate(
+        return `sha384:${hex(await sha384(concatenate(
           encoder.encode(HEAD_HASH_DOMAIN),
           Uint8Array.of(0),
           signaturePayload,
@@ -2061,6 +2221,10 @@ struct NoctwebPublisherSurface {
 
       async function sha256(value) {
         return new Uint8Array(await crypto.subtle.digest("SHA-256", value));
+      }
+
+      async function sha384(value) {
+        return new Uint8Array(await crypto.subtle.digest("SHA-384", value));
       }
 
       function uint64(value) {

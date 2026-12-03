@@ -345,6 +345,9 @@ public struct ClientState: Codable, Equatable {
     public private(set) var hasCompletedOnboarding: Bool
     public private(set) var hasAcceptedPrivacyPolicy: Bool
     public private(set) var hasAcceptedTermsOfUse: Bool
+    /// Local bootstrap authority carried by the encrypted store's rollback anchor.
+    public internal(set) var directV5BootstrapJournal = DirectV5BootstrapJournal()
+    var directV5MessagingState = DirectV5MessagingActivationState()
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case version
@@ -362,6 +365,8 @@ public struct ClientState: Codable, Equatable {
         case hasCompletedOnboarding
         case hasAcceptedPrivacyPolicy
         case hasAcceptedTermsOfUse
+        case directV5BootstrapJournal
+        case directV5MessagingState
     }
 
     public init(
@@ -403,7 +408,8 @@ public struct ClientState: Codable, Equatable {
         let container = try strictClientStateContainer(
             decoder,
             keyedBy: CodingKeys.self,
-            description: "Client state"
+            description: "Client state",
+            optionalKeys: [.directV5BootstrapJournal, .directV5MessagingState]
         )
         version = try container.decode(Int.self, forKey: .version)
         personas = try container.decode([PersonaProfileV1].self, forKey: .personas)
@@ -436,6 +442,27 @@ public struct ClientState: Codable, Equatable {
         hasCompletedOnboarding = try container.decode(Bool.self, forKey: .hasCompletedOnboarding)
         hasAcceptedPrivacyPolicy = try container.decode(Bool.self, forKey: .hasAcceptedPrivacyPolicy)
         hasAcceptedTermsOfUse = try container.decode(Bool.self, forKey: .hasAcceptedTermsOfUse)
+        if container.contains(.directV5BootstrapJournal) {
+            directV5BootstrapJournal = try container.decode(
+                DirectV5BootstrapJournal.self,
+                forKey: .directV5BootstrapJournal
+            )
+            try requireValidClientStateDecoding(
+                !directV5BootstrapJournal.isEmpty,
+                key: .directV5BootstrapJournal,
+                container: container,
+                description: "An empty Direct v5 bootstrap journal must be omitted"
+            )
+        }
+        if container.contains(.directV5MessagingState) {
+            directV5MessagingState = try container.decode(DirectV5MessagingActivationState.self, forKey: .directV5MessagingState)
+            try requireValidClientStateDecoding(
+                !directV5MessagingState.isEmpty,
+                key: .directV5MessagingState,
+                container: container,
+                description: "An empty Direct v5 messaging state must be omitted"
+            )
+        }
         // Persona decoders validate their nested authority and runtime
         // records; only cross-persona and local-setting rules remain here.
         try requireValidClientStateDecoding(
@@ -477,6 +504,12 @@ public struct ClientState: Codable, Equatable {
         try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try container.encode(hasAcceptedPrivacyPolicy, forKey: .hasAcceptedPrivacyPolicy)
         try container.encode(hasAcceptedTermsOfUse, forKey: .hasAcceptedTermsOfUse)
+        if !directV5BootstrapJournal.isEmpty {
+            try container.encode(directV5BootstrapJournal, forKey: .directV5BootstrapJournal)
+        }
+        if !directV5MessagingState.isEmpty {
+            try container.encode(directV5MessagingState, forKey: .directV5MessagingState)
+        }
     }
 
     public internal(set) var activePersona: PersonaProfileV1 {
@@ -550,6 +583,33 @@ public struct ClientState: Codable, Equatable {
             && privacy.isStructurallyValid
             && appLock.isStructurallyValid
             && chatList.isStructurallyValid
+            && directV5BootstrapJournal.isStructurallyValid
+            && hasFreshDirectV5Identifiers
+            && directV5MessagingState.isStructurallyValid(
+                for: directV5BootstrapJournal, personaIDs: Set(personas.map(\.id))
+            )
+    }
+
+    private var hasFreshDirectV5Identifiers: Bool {
+        guard !directV5BootstrapJournal.entries.isEmpty else { return true }
+        let legacyIdentifiers = legacyPairwiseIdentifiers
+        return directV5BootstrapJournal.entries.allSatisfy {
+            !legacyIdentifiers.contains($0.reservation.relationshipID)
+                && !legacyIdentifiers.contains($0.reservation.conversationID)
+        }
+    }
+
+    var legacyPairwiseIdentifiers: Set<UUID> {
+        var identifiers = Set<UUID>()
+        for persona in personas {
+            for relationship in persona.relationships {
+                identifiers.insert(relationship.id)
+                if let conversationID = UUID(uuidString: relationship.conversationID) {
+                    identifiers.insert(conversationID)
+                }
+            }
+        }
+        return identifiers
     }
 
     public var isStructurallyValid: Bool {
@@ -786,6 +846,7 @@ public struct ClientState: Codable, Equatable {
         }
         var candidate = self
         candidate.personas.removeAll { $0.id == id }
+        candidate.directV5MessagingState.removeSessions(ownedBy: id)
         candidate.preferredRelayPreferenceIDsByPersonaID.removeValue(forKey: id)
         candidate.archivedPersonaIDs.remove(id)
         guard try candidate.isStructurallyValidThrowing else {

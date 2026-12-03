@@ -142,12 +142,21 @@ throwing APIs.
 
 ## Protocol profile
 
-The implemented identifiers are:
+The public Swift runtime uses the following identifiers for fresh groups.
 
 ```text
-profile: nw.pq-group.experimental-2
-cipher suite: Noctweave-PQ-Group-Experimental-ML-KEM-768-ML-DSA-65-AES-256-GCM-SHA384-2
+profile: nw.pq-group.experimental-3
+cipher suite: Noctweave-PQ-Group-Experimental-ML-KEM-1024-ML-DSA-87-AES-256-GCM-SHA384-3
 ```
+
+V3 uses group-scoped ML-DSA-87 signatures, ML-KEM-1024 epoch-secret
+encapsulation, HKDF-SHA-384 derivation, and AES-256-GCM. It binds 48-byte
+SHA-384 digests to signed state, admissions, epoch transitions, application
+receipts, and route announcements. `HeadlessMessagingClient` and
+`NoctweavePQGroupRuntimeV2` require this exact profile for live operations.
+V2 records are available through archive readers. Recreating an old group
+requires fresh group and member credentials, a fresh admission for each member,
+and its own keys, epochs, and routes.
 
 The construction borrows useful MLS vocabulary—key packages, welcomes,
 commits, epochs, transcript binding, and provider boundaries—but it is not RFC

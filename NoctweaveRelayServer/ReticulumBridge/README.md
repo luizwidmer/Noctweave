@@ -25,7 +25,8 @@ from the **Noctweave repository root**.
 
 ## Getting started
 
-Use Python 3.9 or newer in an isolated environment:
+Use a supported Python release in an isolated environment. The pinned packages
+require Python 3.10 or newer. The container uses Python 3.15.
 
 ```sh
 python3 -m venv .venv-reticulum
@@ -35,6 +36,19 @@ python3 -m venv .venv-reticulum
 Reticulum creates its own interface configuration. Follow the upstream
 [interface guide](https://reticulum.network/manual/interfaces.html) to select
 AutoInterface, TCP, RNode/LoRa, serial, I2P, or another carrier.
+
+### Upgrade an existing bridge
+
+Before the first restart on RNS 1.6.2, stop the bridge and back up the full
+Reticulum configuration and storage directory and the separate bridge identity
+file. RNS 1.6 migrates legacy storage to SQLite at startup. Keep the pre-upgrade
+snapshot for rollback and verify the bridge advertises the same destination
+hash after the upgrade.
+
+RNS 1.6.2 enforces network stamps by default. Schedule the upgrade with the
+operators of the bridge clients and transport nodes, then test a request and
+response through each required mesh path. Older nodes may be unable to exchange
+traffic with stamp-enforcing nodes. [Reticulum 1.6 migration notes](https://github.com/markqvist/Reticulum/releases/tag/1.6.0)
 
 ### Expose a relay
 
@@ -91,11 +105,10 @@ retry after transport failure.
 
 ### Security boundary
 
-- Noctweave ML-KEM-768, ML-DSA-65, AEAD, route capabilities, and replay rules
-  remain mandatory end to end.
-- Reticulum Link encryption is an additional lower transport layer. Its
-  X25519/Ed25519 identity is not a Noctweave relay identity and is not a
-  post-quantum identity.
+- Direct v5 uses ML-KEM-1024, ML-DSA-87, HKDF-SHA-384 and AES-256-GCM end to
+  end, with the same route capabilities and replay checks across the bridge.
+- Reticulum Link encryption uses X25519/Ed25519 transport identity. Noctweave
+  relay identity and Direct v5 encryption apply independently.
 - The bridge never decrypts or logs message payloads. It validates only bounded
   JSON framing and forwards exact request/response bytes.
 - Server mode accepts only one fixed `/relay` upstream. Loopback is the default;

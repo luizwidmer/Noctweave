@@ -265,10 +265,10 @@ public struct RelayCapabilityManifestV2: Codable, Equatable {
             if noctwebDataEnabled {
                 modules.append(
                     RelayModuleCapabilityV2(
-                        module: NoctwebDataV1.module,
-                        versions: [1],
+                        module: NoctwebDataV2.module,
+                        versions: [UInt16(NoctwebDataV2.version)],
                         status: .experimental,
-                        limits: NoctwebDataV1.advertisedCapabilityLimits(
+                        limits: NoctwebDataV2.advertisedCapabilityLimits(
                             databaseCreationEnabled:
                                 noctwebDataDatabaseCreationEnabled
                         )
@@ -335,7 +335,7 @@ public struct RelayCapabilityManifestV2: Codable, Equatable {
                     limits: [
                         "maxHops": 1,
                         "maxDeliveryLifetimeSeconds": UInt64(
-                            FederationForwardingV1.maximumDeliveryLifetime
+                            FederationForwardingV2.maximumDeliveryLifetime
                         ),
                         "maxPacketBytes": OpaqueRouteRelayCapabilityLimitsV2.maxPacketBytes
                     ]
@@ -362,10 +362,10 @@ public struct RelayCapabilityManifestV2: Codable, Equatable {
         if netHostEnabled && noctwebDataEnabled {
             modules.append(
                 RelayModuleCapabilityV2(
-                    module: NoctwebDataV1.module,
-                    versions: [1],
+                    module: NoctwebDataV2.module,
+                    versions: [UInt16(NoctwebDataV2.version)],
                     status: .experimental,
-                    limits: NoctwebDataV1.advertisedCapabilityLimits(
+                    limits: NoctwebDataV2.advertisedCapabilityLimits(
                         databaseCreationEnabled:
                             noctwebDataDatabaseCreationEnabled
                     )

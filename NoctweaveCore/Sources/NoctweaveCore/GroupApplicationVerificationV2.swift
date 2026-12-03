@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 private struct StrictApplicationVerificationKey: CodingKey {
@@ -74,9 +73,12 @@ public struct GroupApplicationVerificationFrontierV2: Codable, Equatable, Sendab
     }
 
     public var isStructurallyValid: Bool {
-        epoch > 0 && transcriptHash.count == SHA256.byteCount
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transcriptHash.count) else {
+            return false
+        }
+        return epoch > 0
             && credentialHandle.isStructurallyValid
-            && prefixDigest.count == SHA256.byteCount
+            && prefixDigest.count == parameters.digestBytes
             && (nextCounter != 0 || prefixDigest == Self.initialDigest(
                 groupID: groupID, epoch: epoch,
                 transcriptHash: transcriptHash, credentialHandle: credentialHandle
@@ -103,13 +105,17 @@ public struct GroupApplicationVerificationFrontierV2: Codable, Equatable, Sendab
         transcriptHash: Data,
         credentialHandle: GroupScopedCredentialHandleV2
     ) -> Data {
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transcriptHash.count) else {
+            return Data()
+        }
         var epochBytes = epoch.bigEndian
         let epochData = withUnsafeBytes(of: &epochBytes) { Data($0) }
-        return Data(SHA256.hash(data:
-            Data("Noctweave/group-application-prefix/initial/v1\0".utf8)
+        let domainVersion = parameters.version == 2 ? 1 : parameters.version
+        return parameters.digest(
+            Data("Noctweave/group-application-prefix/initial/v\(domainVersion)\0".utf8)
                 + Data(groupID.uuidString.utf8) + epochData + transcriptHash
                 + Data(credentialHandle.rawValue.utf8)
-        ))
+        )
     }
 
     static func precedes(
@@ -218,13 +224,16 @@ public struct GroupApplicationVerificationReceiptV2: Codable, Equatable, Sendabl
     }
 
     public var isStructurallyValid: Bool {
-        epoch > 0 && transcriptHash.count == SHA256.byteCount
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transcriptHash.count) else {
+            return false
+        }
+        return epoch > 0
             && credentialHandle.isStructurallyValid
             && messageCounter < UInt64.max
-            && envelopeDigest.count == SHA256.byteCount
-            && previousPrefixDigest.count == SHA256.byteCount
-            && prefixDigest.count == SHA256.byteCount
-            && ((outcome == .accepted) == (eventDigest?.count == SHA256.byteCount))
+            && envelopeDigest.count == parameters.digestBytes
+            && previousPrefixDigest.count == parameters.digestBytes
+            && prefixDigest.count == parameters.digestBytes
+            && (outcome == .accepted ? eventDigest?.count == parameters.digestBytes : eventDigest == nil)
             && prefixDigest == Self.nextDigest(
                 previous: previousPrefixDigest,
                 eventID: eventID, groupID: groupID, epoch: epoch,
@@ -235,6 +244,16 @@ public struct GroupApplicationVerificationReceiptV2: Codable, Equatable, Sendabl
                 eventDigest: eventDigest,
                 outcome: outcome
             )
+    }
+
+    /// Compares an event with the exact bytes recorded by this accepted receipt.
+    public func matches(event: GroupConversationEventV2) -> Bool {
+        guard outcome == .accepted, let eventDigest,
+              event.id == eventID, event.groupID == groupID,
+              event.authorCredentialHandle == credentialHandle,
+              let parameters = GroupExperimentalParameters(digestByteCount: transcriptHash.count),
+              event.version == parameters.version else { return false }
+        return event.digest == eventDigest
     }
 
     public var frontierAfter: GroupApplicationVerificationFrontierV2 {
@@ -257,12 +276,16 @@ public struct GroupApplicationVerificationReceiptV2: Codable, Equatable, Sendabl
         eventDigest: Data?,
         outcome: GroupApplicationProcessingOutcomeV2
     ) -> Data {
+        guard let parameters = GroupExperimentalParameters(digestByteCount: transcriptHash.count) else {
+            return Data()
+        }
         var epochBytes = epoch.bigEndian
         var counterBytes = messageCounter.bigEndian
         let epochData = withUnsafeBytes(of: &epochBytes) { Data($0) }
         let counterData = withUnsafeBytes(of: &counterBytes) { Data($0) }
-        return Data(SHA256.hash(data:
-            Data("Noctweave/group-application-prefix/step/v1\0".utf8)
+        let domainVersion = parameters.version == 2 ? 1 : parameters.version
+        return parameters.digest(
+            Data("Noctweave/group-application-prefix/step/v\(domainVersion)\0".utf8)
                 + previous + Data(groupID.uuidString.utf8)
                 + Data(eventID.uuidString.utf8) + epochData
                 + transcriptHash + Data(credentialHandle.rawValue.utf8)
@@ -271,7 +294,7 @@ public struct GroupApplicationVerificationReceiptV2: Codable, Equatable, Sendabl
                 + Data(outcome.rawValue.utf8)
                 + Data([eventDigest == nil ? 0 : 1])
                 + (eventDigest ?? Data())
-        ))
+        )
     }
 }
 

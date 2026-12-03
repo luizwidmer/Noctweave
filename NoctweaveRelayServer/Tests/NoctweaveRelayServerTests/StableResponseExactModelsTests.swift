@@ -158,7 +158,7 @@ final class StableResponseExactModelsTests: XCTestCase {
             curatedRequireSignedDirectory: true,
             federationDirectoryPublicKey: Data(
                 repeating: 0x44,
-                count: OQSSignatureVerifier.mlDSA65PublicKeyBytes
+                count: FederationDirectorySignature.publicKeyBytes
             ),
             knownOpenPeers: [endpointB],
             openFederationDiscovery: openDiscovery,
@@ -231,7 +231,7 @@ final class StableResponseExactModelsTests: XCTestCase {
             signatureAlgorithm: FederationDirectorySignature.algorithm,
             signature: Data(
                 repeating: 0x55,
-                count: OQSSignatureVerifier.mlDSA65SignatureBytes
+                count: FederationDirectorySignature.signatureBytes
             )
         )
         try assertExactObject(

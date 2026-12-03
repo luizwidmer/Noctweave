@@ -135,7 +135,7 @@ private final class OpaqueRouteRelayTCPHarness {
     init(configuration: RelayConfiguration) throws {
         group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let relayIdentityRuntime = RelayIdentityRuntime(
-            keyMaterial: try RelayIdentityKeyMaterialV1.generate()
+            keyMaterial: try RelayIdentityKeyMaterialV2.generate()
         )
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 16)

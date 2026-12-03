@@ -20,7 +20,7 @@ enum NoctwebNamespaceSQLiteStore {
         to: sqlite3_destructor_type.self
     )
 
-    static func load(at url: URL) throws -> NoctwebNamespaceLedgerV1 {
+    static func load(at url: URL) throws -> NoctwebNamespaceLedgerV2 {
         var database: OpaquePointer?
         try open(at: url, database: &database)
         defer { sqlite3_close(database) }
@@ -41,7 +41,7 @@ enum NoctwebNamespaceSQLiteStore {
         defer { sqlite3_finalize(statement) }
         switch sqlite3_step(statement) {
         case SQLITE_DONE:
-            let empty = NoctwebNamespaceLedgerV1()
+            let empty = NoctwebNamespaceLedgerV2()
             try save(empty, in: database)
             return empty
         case SQLITE_ROW:
@@ -53,7 +53,7 @@ enum NoctwebNamespaceSQLiteStore {
             }
             do {
                 return try RelayCodec.decoder().decode(
-                    NoctwebNamespaceLedgerV1.self,
+                    NoctwebNamespaceLedgerV2.self,
                     from: Data(bytes: bytes, count: count)
                 )
             } catch {
@@ -65,7 +65,7 @@ enum NoctwebNamespaceSQLiteStore {
     }
 
     static func save(
-        _ ledger: NoctwebNamespaceLedgerV1,
+        _ ledger: NoctwebNamespaceLedgerV2,
         at url: URL
     ) throws {
         var database: OpaquePointer?
@@ -77,7 +77,7 @@ enum NoctwebNamespaceSQLiteStore {
     }
 
     private static func save(
-        _ ledger: NoctwebNamespaceLedgerV1,
+        _ ledger: NoctwebNamespaceLedgerV2,
         in database: OpaquePointer
     ) throws {
         let encoded = try RelayCodec.encoder(sortedKeys: true).encode(ledger)

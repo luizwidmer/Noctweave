@@ -46,10 +46,10 @@ swift run --package-path NoctweaveCore NoctweaveCLI info --relay http://127.0.0.
 
 ## Messaging tasks
 
-Read `references/messaging-cli.md` for local persona initialization, one-use
-contact rendezvous, pairwise send/sync, durable group admission and transport,
-prekey renewal, route rollover, explicit continuity, persona burn, and complete
-local-state erasure.
+Read `references/messaging-cli.md` for local persona initialization, fresh
+Direct v5 enrollment, send and sync, lease renewal, route recovery, retired
+relationship and group records, persona burn, and complete local-state erasure.
+Use the public SDK documentation for experimental group transport work.
 
 ## Relay tasks
 

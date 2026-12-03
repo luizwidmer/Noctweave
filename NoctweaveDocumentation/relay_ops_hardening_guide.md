@@ -1,6 +1,6 @@
 # Noctweave Relay Operator Hardening Guide
 
-Updated July 18, 2026 for the clean 1.0 relay.
+Updated December 3, 2026.
 
 The relay stores capability-protected ciphertext for direct client submission
 and receiver synchronization. It is not anonymous infrastructure: an operator
@@ -26,6 +26,90 @@ client -> HTTPS/WSS reverse proxy -> POST or WebSocket /relay -> relay bridge
 
 Advertise the public explicit endpoint and TLS state. Do not publish loopback,
 private, link-local, or ambiguous endpoints into public federation.
+
+### TLS and post-quantum key agreement
+
+The bundled Caddy configuration requires TLS 1.3 and offers `X25519MLKEM768`,
+`X25519` and `secp256r1`. The last two groups support clients that implement
+TLS 1.3 with classical key agreement.
+The native Network.framework raw TLS client and listener require TLS 1.3, as
+does the Swift `RelayClient` for HTTPS/WSS on Apple platforms. Before upgrading,
+verify that peers, clients and any TLS intermediaries can connect over TLS 1.3.
+For a third-party reverse proxy, set the same TLS version floor on the proxy
+itself and keep its plaintext upstream isolated.
+[Bundled Caddy configuration](../NoctweaveRelayServer/Caddyfile.layer4)
+
+Inventory each public TLS endpoint and any additional TLS hops. Record who
+operates each endpoint, its TLS library and version, minimum TLS version,
+negotiated key agreement group, certificate issuer and signature algorithm,
+and the client versions tested. On supported TLS stacks, prefer a standardized
+hybrid group such as `X25519MLKEM768`. Validate the deployment with
+representative clients and intermediaries before making a hybrid group
+mandatory. A TLS 1.3 connection can still negotiate classical key agreement.
+Key agreement derives session keys, and certificates authenticate the TLS peer.
+Noctweave clients independently verify the relay identity and encrypt payloads
+end to end. [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)
+
+Run `python3 scripts/check-pq-tls-reference.py --openssl /path/to/openssl` from
+the repository root to exercise an OpenSSL 4 reference configuration on loopback.
+The probe generates disposable ML-DSA-87 roots and leaf certificates, checks
+trust overlap and retirement, and requires TLS 1.3 with standalone `MLKEM1024`,
+`TLS_AES_256_GCM_SHA384`, and ML-DSA-87 authentication. It also checks rejection
+of an untrusted issuer, an incorrect hostname, a hybrid or classical-only group,
+AES-128-GCM, ML-DSA-65, and TLS 1.2. Test each actual relay endpoint, client
+platform, and TLS hop before deploying a stricter policy.
+[Draft CNSA TLS profile](https://datatracker.ietf.org/doc/html/draft-becker-cnsa2-tls-profile-06) · [OpenSSL group configuration](https://docs.openssl.org/4.0/man3/SSL_CONF_cmd/)
+
+The bundled Caddy 2.11.9 image can serve an operator-supplied ML-DSA-87 leaf
+and chain. The container release gate tests the image on loopback with a
+disposable ML-DSA-87 chain and checks negotiation of `X25519MLKEM768` and
+`X25519`, plus rejection of TLS 1.2 without SNI. Its Go runtime requires the
+seed-only PKCS#8 encoding for an OpenSSL-generated ML-DSA private key. In an
+operator-managed PKI, convert the key in restricted storage before providing
+the certificate and key paths to Caddy.
+[Container release gate](dependency_sbom_and_release_policy.md#dependency-audit-procedure)
+
+```sh
+umask 077
+openssl pkey -in relay-original-key.pem -out relay-caddy-key.pem \
+  -provparam ml-dsa.output_formats=seed-only
+```
+
+The bundled [strict Caddy profile](../NoctweaveRelayServer/Caddyfile.cnsa2)
+requires standalone `MLKEM1024`, `TLS_AES_256_GCM_SHA384`, ML-DSA-87
+`CertificateVerify`, and ML-DSA-87 signatures in every certificate the server
+sends. It disables session tickets and TLS-ALPN certificate issuance. It expects
+`RELAY_DOMAIN`, `RELAY_HTTP_UPSTREAM`, `RELAY_TLS_CERT_FILE`, and
+`RELAY_TLS_KEY_FILE`, with a server certificate chain from a trusted ML-DSA-87
+CA. Use the patched Noctweave Caddy image with this file. The container release
+gate checks the exact image with both bundled configurations.
+[Go 1.27 TLS and X.509 notes](https://go.dev/doc/go1.27) ·
+[Source patch notes](../NoctweaveRelayServer/CaddyPatches/README.md)
+
+On macOS 27.2.1, Apple Security rejected a disposable ML-DSA-87 chain with
+its test root explicitly supplied. OpenSSL validated the same chain, and
+Apple Security validated a P-384 control with an explicitly supplied root.
+Native Apple clients continue to require successful system trust and hostname
+validation. Verify strict TLS for each client platform.
+
+From a representative client network, probe the public listener with OpenSSL
+3.5 or later. Set the hostname and port to the advertised endpoint. For a
+private CA, supply its trusted root with `-CAfile`.
+
+```sh
+relay_host=relay.example
+openssl s_client -connect "${relay_host}:443" -servername "$relay_host" \
+  -verify_hostname "$relay_host" -verify_return_error -tls1_3 -brief </dev/null
+```
+
+Check the negotiated group and verification result. Use
+`-groups X25519MLKEM768` to test the hybrid listener. For the strict listener,
+use `-groups MLKEM1024 -ciphersuites TLS_AES_256_GCM_SHA384 -sigalgs mldsa87`.
+For the TLS floor check, use the original command with `-tls1_2` in place of
+`-tls1_3` and confirm that the listener rejects the handshake. To inspect the
+server-supplied certificates, use `-showcerts` in place of `-brief` and review
+the chain against the deployment's PKI inventory. Run the relay's HTTPS/WSS
+checks below using the client versions in service.
 
 ## Relay roles
 
@@ -152,6 +236,10 @@ leases, and media blobs. Realtime routes and shared logs are not
 temporal-bucketed; do not silently apply the normal attachment bucket policy
 to them. Treat their timing as an explicit metadata tradeoff.
 
+Media creation removes expired blobs and their chunks before checking capacity.
+An exact create retry for a live blob keeps its original expiry. Creating the
+same blob ID after expiry starts an empty blob with a new expiry.
+
 Keep `nw.pairing-lobby@1` disabled unless same-relay discovery is a deliberate
 product feature. When enabled it requires realtime routes, exposes an
 enumerable set of at most 32 opaque 12 KiB announcements, and retains each
@@ -252,7 +340,8 @@ request, storage, network, and operator-policy controls.
 - immutable liboqs and Swift dependency pins;
 - current native and CycloneDX SBOMs;
 - non-root container and restrictive volume permissions;
-- TLS/reverse-proxy integration test;
+- TLS/reverse-proxy integration test, including the configured TLS floor,
+  key agreement group and certificate trust from representative clients;
 - backup/restore and disk-pressure exercise;
 - attachment/IPFS failure exercise if enabled;
 - federation-mode-specific directory/coordination test if federation is

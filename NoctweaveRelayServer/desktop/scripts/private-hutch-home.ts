@@ -1,15 +1,15 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
-const MINIMUM_BUN_VERSION = [1, 4, 4] as const;
+const MINIMUM_BUN_VERSION = [1, 4, 5] as const;
 
 export function requirePatchedBun(version: string | undefined = process.versions.bun): void {
   const match = version?.match(/^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/);
-  if (!match) throw new Error("Bun 1.4.4 or newer is required for desktop tooling.");
+  if (!match) throw new Error("Bun 1.4.5 or newer is required for desktop tooling.");
   for (let index = 0; index < MINIMUM_BUN_VERSION.length; index++) {
     const part = Number(match[index + 1]);
     if (!Number.isSafeInteger(part) || part < MINIMUM_BUN_VERSION[index]!) {
-      throw new Error("Bun 1.4.4 or newer is required for desktop tooling.");
+      throw new Error("Bun 1.4.5 or newer is required for desktop tooling.");
     }
     if (part > MINIMUM_BUN_VERSION[index]!) return;
   }

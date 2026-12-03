@@ -36,9 +36,9 @@ runCheckedBuild({
     archive, update, wrapperMetadata: metadata,
     versionEntry: posix.join(payloadResources, "version.json"),
     buildEntry: posix.join(payloadResources, "build.json"),
+    ...(platform === "macos" ? { bundledBunEntry: posix.join(payloadBundle, "Contents", "MacOS", "bun") } : {}),
     requiredEntries: [
       posix.join(payloadBundle, ...(platform === "macos" ? ["Contents", "MacOS", "launcher"] : ["bin", platform === "win" ? "launcher.exe" : "launcher"])),
-      ...(platform === "macos" ? [posix.join(payloadBundle, "Contents", "MacOS", "bun")] : []),
       posix.join(payloadResources, "app", "bun", "index.js"),
       posix.join(payloadResources, "app", "views", "mainview", "index.html"),
       posix.join(payloadResources, "app", "views", "mainview", "index.js"),

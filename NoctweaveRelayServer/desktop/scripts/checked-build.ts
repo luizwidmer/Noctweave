@@ -85,6 +85,7 @@ export function verifyReleaseArchive(options: {
   versionEntry: string;
   buildEntry: string;
   requiredEntries: string[];
+  bundledBunEntry?: string;
   expected: {
     version: string; identifier: string; platform: string; arch: string;
     name: string; electrobunVersion: string; bunVersion: string; mainProcess: string;
@@ -93,13 +94,11 @@ export function verifyReleaseArchive(options: {
   const entries = execFileSync("tar", ["-tf", options.archive], {
     encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
   }).trimEnd().split("\n");
-  const readEntry = (entry: string): Buffer => {
+  const readEntry = (entry: string, maxBuffer = 16 * 1024 * 1024): Buffer => {
     if (entries.filter(value => value === entry).length !== 1) {
       throw new Error(`Archive must contain exactly one required member: ${entry}`);
     }
-    const value = execFileSync("tar", ["-xOf", options.archive, entry], {
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const value = execFileSync("tar", ["-xOf", options.archive, entry], { maxBuffer });
     if (value.length === 0) throw new Error(`Archive member is empty or not a regular file: ${entry}`);
     return value;
   };
@@ -124,4 +123,8 @@ export function verifyReleaseArchive(options: {
     throw new Error("Installer wrapper does not contain the verified app archive.");
   }
   for (const entry of options.requiredEntries) readEntry(entry);
+  if (options.bundledBunEntry) {
+    // The macOS runtime exceeds the limit for ordinary payload members.
+    readEntry(options.bundledBunEntry, 128 * 1024 * 1024);
+  }
 }

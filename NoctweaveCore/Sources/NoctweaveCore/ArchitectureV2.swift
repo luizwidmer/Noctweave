@@ -436,7 +436,7 @@ public struct ProtocolCapabilityManifest: Codable, Equatable {
         ProtocolModuleCapability(module: "nw.opaque-route", versions: [2], status: .provisional),
         ProtocolModuleCapability(module: "nw.rendezvous-transport", versions: [2], status: .provisional),
         ProtocolModuleCapability(module: "nw.blobs", versions: [1], status: .provisional),
-        ProtocolModuleCapability(module: "nw.call", versions: [1], status: .experimental),
+        ProtocolModuleCapability(module: "nw.call", versions: [UInt16(NoctweaveCallV2.version)], status: .experimental),
         ProtocolModuleCapability(module: "nw.groups", versions: [2], status: .experimental),
         ProtocolModuleCapability(module: "nw.wake", versions: [1], status: .experimental),
         ProtocolModuleCapability(module: "nw.federation", versions: [1], status: .provisional),
@@ -444,7 +444,11 @@ public struct ProtocolCapabilityManifest: Codable, Equatable {
         ProtocolModuleCapability(module: "nw.open-discovery", versions: [1], status: .experimental),
         ProtocolModuleCapability(module: "nw.net-passthrough", versions: [1], status: .provisional),
         ProtocolModuleCapability(module: "nw.net-host", versions: [1], status: .provisional),
-        ProtocolModuleCapability(module: "nw.noctweb-data", versions: [1], status: .experimental),
+        ProtocolModuleCapability(
+            module: NoctwebDataV2.module,
+            versions: [UInt16(NoctwebDataV2.version)],
+            status: .experimental
+        ),
         ProtocolModuleCapability(
             module: "nw.privacy.hidden-retrieval",
             versions: [1],

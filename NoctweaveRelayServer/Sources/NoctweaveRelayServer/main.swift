@@ -283,7 +283,7 @@ struct ServerConfig {
         var openFederationDHTMaxRecordsPerHost = Int(environment["NOCTWEAVE_OPEN_FEDERATION_DHT_MAX_RECORDS_PER_HOST"] ?? "") ?? 4
         var openFederationDHTMaxQueryRecords = Int(environment["NOCTWEAVE_OPEN_FEDERATION_DHT_MAX_QUERY_RECORDS"] ?? "") ?? 256
         var coordinatorDirectorySigningPrivateKey: Data? = environment["NOCTWEAVE_COORDINATOR_SIGNING_KEY"]
-            .flatMap { Data(base64Encoded: $0) }
+            .map { Data(base64Encoded: $0) ?? Data() }
         var curatedStrictPolicyEnabled = true
         var curatedCoordinatorQuorum = 1
         var curatedRequireSignedDirectory = true
@@ -632,10 +632,7 @@ struct ServerConfig {
                     openFederationDHTMaxQueryRecords = max(1, parsed)
                 }
             case "--coordinator-directory-signing-key":
-                if let value = iterator.next(),
-                   let decoded = Data(base64Encoded: value) {
-                    coordinatorDirectorySigningPrivateKey = decoded
-                }
+                coordinatorDirectorySigningPrivateKey = iterator.next().flatMap { Data(base64Encoded: $0) } ?? Data()
             case "--curated-strict-policy":
                 if let value = iterator.next() {
                     curatedStrictPolicyEnabled = parseBoolFlag(value, defaultValue: true)
@@ -820,10 +817,6 @@ struct ServerConfig {
         )
         federationCoordinatorEndpoints = Array(federationCoordinatorEndpoints.prefix(16))
         federationAllowList = Array(federationAllowList.prefix(256))
-        if let key = coordinatorDirectorySigningPrivateKey, key.count > 16_384 {
-            coordinatorDirectorySigningPrivateKey = nil
-        }
-
         let hiddenRetrieval = hiddenRetrievalEnabled
             ? HiddenRetrievalSupport(
                 mode: hiddenRetrievalMode,
@@ -1204,43 +1197,47 @@ if let dataDir = config.dataDir {
 } else {
     fileURL = nil
 }
-let relayIdentityKeyMaterial: RelayIdentityKeyMaterialV1
-if let dataDir = config.dataDir {
-    let keyURL = dataDir.appendingPathComponent(
-        "relay_identity_v1.json",
-        isDirectory: false
-    )
+let coordinatorDirectorySigningKey: Data?
+if config.relayKind == .coordinator {
     do {
-        if FileManager.default.fileExists(atPath: keyURL.path) {
-            let encoded = try RelayServerSecureFileIO.read(
-                from: keyURL,
-                maximumBytes: 32_768
-            )
-            relayIdentityKeyMaterial = try JSONDecoder().decode(
-                RelayIdentityKeyMaterialV1.self,
-                from: encoded
+        if let dataDir = config.dataDir {
+            coordinatorDirectorySigningKey = try FederationDirectorySignature.loadOrGenerate(
+                in: dataDir,
+                configuredKey: config.coordinatorDirectorySigningPrivateKey
             )
         } else {
-            let generated = try RelayIdentityKeyMaterialV1.generate()
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            try RelayServerSecureFileIO.writePrivate(
-                encoder.encode(generated),
-                to: keyURL,
-                maximumBytes: 32_768
+            coordinatorDirectorySigningKey = try FederationDirectorySignature.privateKeyDataThrowing(
+                from: config.coordinatorDirectorySigningPrivateKey
             )
-            relayIdentityKeyMaterial = generated
+            if config.coordinatorDirectorySigningPrivateKey == nil {
+                print("[relay] Warning: coordinator signing key is ephemeral in memory-only mode.")
+            }
         }
     } catch {
-        print("[relay] Refusing to start because the persistent relay identity is unavailable or invalid.")
+        print("[relay] Coordinator mode requires a valid V2 ML-DSA-87 directory signing key and data directory.")
+        exit(2)
+    }
+} else {
+    coordinatorDirectorySigningKey = nil
+}
+
+let relayIdentityKeyMaterial: RelayIdentityKeyMaterialV2
+if let dataDir = config.dataDir {
+    do {
+        relayIdentityKeyMaterial = try RelayIdentityKeyMaterialV2.loadOrGenerate(in: dataDir)
+    } catch RelayIdentityError.freshDataDirectoryRequired {
+        print("[relay] Relay identity V2 requires a fresh data directory.")
+        exit(2)
+    } catch {
+        print("[relay] Refusing to start because the persistent ML-DSA-87 relay identity is unavailable or invalid.")
         exit(2)
     }
 } else {
     do {
-        relayIdentityKeyMaterial = try RelayIdentityKeyMaterialV1.generate()
+        relayIdentityKeyMaterial = try RelayIdentityKeyMaterialV2.generate()
         print("[relay] Warning: relay identity is ephemeral in memory-only mode.")
     } catch {
-        print("[relay] Refusing to start because ML-DSA-65 relay identity generation is unavailable.")
+        print("[relay] Refusing to start because ML-DSA-87 relay identity generation is unavailable.")
         exit(2)
     }
 }
@@ -1266,43 +1263,21 @@ case .ipfs:
 }
 let netHostStore: NoctweaveNetHostStore?
 if config.netHostEnabled {
-    let signingPrivateKey: Curve25519.Signing.PrivateKey
-    if let dataDir = config.dataDir {
-        let keyURL = dataDir.appendingPathComponent(
-            "noctweave_net_host_signing_key",
-            isDirectory: false
-        )
-        do {
-            if FileManager.default.fileExists(atPath: keyURL.path) {
-                let keyData = try RelayServerSecureFileIO.read(
-                    from: keyURL,
-                    maximumBytes: 32
-                )
-                guard keyData.count == 32 else {
-                    throw NoctweaveNetHostStoreError.corruptPersistence
-                }
-                signingPrivateKey = try Curve25519.Signing.PrivateKey(
-                    rawRepresentation: keyData
-                )
-            } else {
-                signingPrivateKey = Curve25519.Signing.PrivateKey()
-                try RelayServerSecureFileIO.writePrivate(
-                    signingPrivateKey.rawRepresentation,
-                    to: keyURL,
-                    maximumBytes: 32
-                )
-            }
-        } catch {
-            print("[relay] Refusing to start because the Noctweave Net host signing key is unavailable.")
-            exit(2)
+    let signingKey: NoctweaveNetHostSigningKeyV2
+    do {
+        if let dataDir = config.dataDir {
+            signingKey = try NoctweaveNetHostSigningKeyV2.loadOrGenerate(in: dataDir)
+        } else {
+            signingKey = try NoctweaveNetHostSigningKeyV2.generate()
+            print("[relay] Warning: Noctweave Net host receipts use an ephemeral key in memory-only mode.")
         }
-    } else {
-        signingPrivateKey = Curve25519.Signing.PrivateKey()
-        print("[relay] Warning: Noctweave Net host receipts use an ephemeral key in memory-only mode.")
+    } catch {
+        print("[relay] Refusing to start because the V2 Noctweave Net host signing key is unavailable.")
+        exit(2)
     }
     let hostStore = NoctweaveNetHostStore(
         directoryURL: config.dataDir?.appendingPathComponent("net-host", isDirectory: true),
-        signingPrivateKey: signingPrivateKey,
+        signingKey: signingKey,
         defaultTTLSeconds: config.netHostDefaultTTLSeconds,
         maximumObjects: config.netHostMaximumObjects,
         maximumTotalBytes: config.netHostMaximumTotalBytes
@@ -1322,6 +1297,7 @@ if let netHostStore {
     do {
         noctwebPublisherSurface = try NoctwebPublisherSurface(
             hostSigningPublicKey: netHostStore.signingPublicKey,
+            relaySigningPublicKey: relayIdentityKeyMaterial.signingPublicKey,
             operatorSuffix: config.noctwebRelaySuffix
         )
     } catch {
@@ -1348,6 +1324,10 @@ do {
 // this in the opposite order makes a fresh persistent relay look corrupt.
 let noctwebDataStore: RelayNoctwebDataStore?
 if config.noctwebDataEnabled {
+    guard OQSSignatureVerifier.shared.isAvailable(for: NoctwebDataV2.signingAlgorithm) else {
+        print("[relay] nw.noctweb-data@2 requires the ML-DSA-87 runtime.")
+        exit(2)
+    }
     let dataStore = RelayNoctwebDataStore(fileURL: fileURL)
     do {
         try dataStore.load()
@@ -1411,7 +1391,7 @@ var relayConfiguration = RelayConfiguration(
     openFederationDHTMaxRecords: config.openFederationDHTMaxRecords,
     openFederationDHTMaxRecordsPerHost: config.openFederationDHTMaxRecordsPerHost,
     openFederationDHTMaxQueryRecords: config.openFederationDHTMaxQueryRecords,
-    coordinatorDirectorySigningPrivateKey: config.coordinatorDirectorySigningPrivateKey,
+    coordinatorDirectorySigningPrivateKey: coordinatorDirectorySigningKey,
     curatedStrictPolicyEnabled: config.curatedStrictPolicyEnabled,
     curatedCoordinatorQuorum: config.curatedCoordinatorQuorum,
     curatedRequireSignedDirectory: config.curatedRequireSignedDirectory,
@@ -1425,60 +1405,6 @@ var relayConfiguration = RelayConfiguration(
 let coturnCredentialIssuer = config.turnSharedSecret.flatMap(
     CoturnCredentialIssuer.init(sharedSecret:)
 )
-if relayConfiguration.kind == .coordinator {
-    if relayConfiguration.coordinatorDirectorySigningPrivateKey == nil,
-       let dataDir = config.dataDir {
-        let keyURL = dataDir.appendingPathComponent("coordinator_directory_signing_key")
-        let existing: Data?
-        if FileManager.default.fileExists(atPath: keyURL.path) {
-            do {
-                existing = try RelayServerSecureFileIO.read(
-                    from: keyURL,
-                    maximumBytes: 16_384
-                )
-            } catch {
-                print("[relay] Refusing to replace an unreadable coordinator signing key file.")
-                exit(2)
-            }
-        } else {
-            existing = nil
-        }
-        let normalized: Data
-        do {
-            normalized = try FederationDirectorySignature.privateKeyDataThrowing(from: existing)
-        } catch {
-            print("[relay] Coordinator mode requires runtime liboqs support for ML-DSA-65 directory signing.")
-            exit(2)
-        }
-        if existing != normalized {
-            do {
-                try RelayServerSecureFileIO.writePrivate(
-                    normalized,
-                    to: keyURL,
-                    maximumBytes: 16_384
-                )
-            } catch {
-                print("[relay] Unable to persist the coordinator signing key securely.")
-                exit(2)
-            }
-        }
-        relayConfiguration.coordinatorDirectorySigningPrivateKey = normalized
-    }
-    let normalizedSigningKey: Data
-    do {
-        normalizedSigningKey = try FederationDirectorySignature.privateKeyDataThrowing(
-            from: relayConfiguration.coordinatorDirectorySigningPrivateKey
-        )
-    } catch {
-        print("[relay] Coordinator mode requires runtime liboqs support for ML-DSA-65 directory signing.")
-        exit(2)
-    }
-    relayConfiguration.coordinatorDirectorySigningPrivateKey = normalizedSigningKey
-    if config.dataDir == nil, config.coordinatorDirectorySigningPrivateKey == nil {
-        print("[relay] Warning: coordinator signing key is ephemeral in memory-only mode; provide --coordinator-directory-signing-key for stable trust.")
-    }
-}
-
 if relayConfiguration.noctwebRelaySuffix != nil {
     var identityEndpoint = relayConfiguration.advertisedEndpoint
     if identityEndpoint == nil {
@@ -1629,7 +1555,7 @@ do {
             "Relay identity": relayIdentityRuntime.relayID.rawValue,
             "Noctweb suffix": relayConfiguration.noctwebRelaySuffix?.rawValue ?? "Unclaimed",
             "Noctweb hosting": config.netHostEnabled ? "Enabled · nw.net-host@1" : "Disabled",
-            "Noctweb data": config.noctwebDataEnabled ? "Enabled · nw.noctweb-data@1" : "Disabled",
+            "Noctweb data": config.noctwebDataEnabled ? "Enabled · nw.noctweb-data@2" : "Disabled",
             "Noctweb DB creation": config.noctwebDataDatabaseCreationEnabled
                 ? "Enabled · password required"
                 : "Disabled",

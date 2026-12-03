@@ -38,7 +38,7 @@ final class OperatorWebUITests: XCTestCase {
         XCTAssertTrue(OperatorWebUI.html.contains("name=\"netHostEnabled\" type=\"checkbox\""))
         XCTAssertTrue(OperatorWebUI.html.contains("name=\"noctwebDataEnabled\" type=\"checkbox\""))
         XCTAssertTrue(OperatorWebUI.html.contains("name=\"noctwebDataDatabaseCreationEnabled\" type=\"checkbox\""))
-        XCTAssertTrue(OperatorWebUI.html.contains("nw.noctweb-data@1"))
+        XCTAssertTrue(OperatorWebUI.html.contains("nw.noctweb-data@2"))
         XCTAssertTrue(OperatorWebUI.javascript.contains("noctwebDataEnabled:b(\"noctwebDataEnabled\")"))
         XCTAssertTrue(OperatorWebUI.javascript.contains("noctwebDataDatabaseCreationEnabled:b(\"noctwebDataDatabaseCreationEnabled\")"))
         XCTAssertTrue(OperatorWebUI.javascript.contains("realtimeRoutesEnabled:b(\"realtimeRoutesEnabled\")"))

@@ -1,7 +1,7 @@
 ARG LIBOQS_VERSION=0.16.0
 ARG LIBOQS_COMMIT=5a1a854b0dc9f2141bdc771c555ee60c37950183
 
-FROM swift:6.1-jammy@sha256:0a58f05d6c3d3ab48d3cc6f72202fce9bdda52f79f1f6e581c018fa70a590c67 AS builder
+FROM swift:6.4.3-jammy@sha256:a76121ceda0315af40b7c15e71a8447248a318787b0d8b41b212a2812279542f AS builder
 ARG LIBOQS_VERSION
 ARG LIBOQS_COMMIT
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
@@ -20,7 +20,7 @@ RUN git init /tmp/liboqs \
     && test "$(git -C /tmp/liboqs rev-parse HEAD)" = "${LIBOQS_COMMIT}" \
     && cmake -G Ninja -S /tmp/liboqs -B /tmp/liboqs/build \
         -DOQS_BUILD_ONLY_LIB=ON \
-        -DOQS_MINIMAL_BUILD="KEM_ml_kem_768;SIG_ml_dsa_65" \
+        -DOQS_MINIMAL_BUILD="KEM_ml_kem_768;KEM_ml_kem_1024;SIG_ml_dsa_65;SIG_ml_dsa_87" \
         -DBUILD_SHARED_LIBS=ON \
         -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /tmp/liboqs/build -j"$(nproc)" \
@@ -32,7 +32,7 @@ RUN swift build -c release \
     && strip --strip-unneeded .build/release/NoctweaveRelayServer \
     && strip --strip-unneeded "$(readlink -f /usr/local/lib/liboqs.so.9)"
 
-FROM ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11
+FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates \
     libcurl4 \
@@ -47,6 +47,7 @@ RUN groupadd --system --gid 10001 noctweave \
     && chown noctweave:noctweave /data
 WORKDIR /app
 COPY --from=builder /app/.build/release/NoctweaveRelayServer /usr/local/bin/noctweave-relay
+COPY --from=builder /app/Sources/NoctweaveRelayServer/Resources/NoctwebOQS /usr/local/bin/NoctweaveRelayServer_NoctweaveRelayServer.resources/NoctwebOQS
 USER noctweave:noctweave
 EXPOSE 9339 9340 9090
 ENV NOCTWEAVE_RELAY_PORT=9339

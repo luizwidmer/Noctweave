@@ -78,15 +78,15 @@ final class ManualFederationPeerTests: XCTestCase {
         defer { relay.stop() }
         let suffix = NoctwebRelaySuffixV1(rawValue: ".outsider")!
         let attacker = try namespaceClaim(
-            key: RelayIdentityKeyMaterialV1.generate(),
+            key: RelayIdentityKeyMaterialV2.generate(),
             federation: FederationDescriptor(mode: .solo),
             suffix: suffix,
             endpoint: endpoint
         )
 
         let response = try await RelayClient(endpoint: endpoint).send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: attacker)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: attacker)
             )
         )
         XCTAssertEqual(response.error?.code, .authenticationRequired)
@@ -108,7 +108,7 @@ final class ManualFederationPeerTests: XCTestCase {
             description: "receiver operator note"
         )
         let peerSuffix = NoctwebRelaySuffixV1(rawValue: ".allowedpeer")!
-        let peerKey = try RelayIdentityKeyMaterialV1.generate()
+        let peerKey = try RelayIdentityKeyMaterialV2.generate()
         let peer = RelayServer(
             store: RelayStore(storeURL: nil),
             configuration: RelayConfiguration(
@@ -153,8 +153,8 @@ final class ManualFederationPeerTests: XCTestCase {
         let snapshotResponse = try await RelayClient(
             endpoint: receiverEndpoint
         ).send(
-            .getNoctwebNamespaceSnapshotV1(
-                NoctwebNamespaceSnapshotRequestV1(
+            .getNoctwebNamespaceSnapshotV2(
+                NoctwebNamespaceSnapshotRequestV2(
                     federationMode: .manual,
                     federationName: federation.name
                 )
@@ -166,7 +166,7 @@ final class ManualFederationPeerTests: XCTestCase {
 
         let unlistedSuffix = NoctwebRelaySuffixV1(rawValue: ".unlisted")!
         let unlisted = try namespaceClaim(
-            key: RelayIdentityKeyMaterialV1.generate(),
+            key: RelayIdentityKeyMaterialV2.generate(),
             federation: federation,
             suffix: unlistedSuffix,
             endpoint: receiverEndpoint
@@ -174,8 +174,8 @@ final class ManualFederationPeerTests: XCTestCase {
         let unlistedResponse = try await RelayClient(
             endpoint: receiverEndpoint
         ).send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: unlisted)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: unlisted)
             )
         )
         XCTAssertEqual(unlistedResponse.error?.code, .authenticationRequired)
@@ -184,7 +184,7 @@ final class ManualFederationPeerTests: XCTestCase {
 
         let forgedSuffix = NoctwebRelaySuffixV1(rawValue: ".forgedpeer")!
         let forged = try namespaceClaim(
-            key: RelayIdentityKeyMaterialV1.generate(),
+            key: RelayIdentityKeyMaterialV2.generate(),
             federation: federation,
             suffix: forgedSuffix,
             endpoint: peerEndpoint
@@ -192,8 +192,8 @@ final class ManualFederationPeerTests: XCTestCase {
         let forgedResponse = try await RelayClient(
             endpoint: receiverEndpoint
         ).send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: forged)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: forged)
             )
         )
         XCTAssertEqual(forgedResponse.error?.code, .authenticationRequired)
@@ -218,8 +218,8 @@ final class ManualFederationPeerTests: XCTestCase {
         let admittedResponse = try await RelayClient(
             endpoint: receiverEndpoint
         ).send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: fallbackIdentity)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: fallbackIdentity)
             )
         )
         XCTAssertNotNil(admittedResponse.successBody)
@@ -236,8 +236,8 @@ final class ManualFederationPeerTests: XCTestCase {
         let suffix = NoctwebRelaySuffixV1(rawValue: ".hosted")!
         let hostStore = try RelayNoctwebHostStore(
             directoryURL: nil,
-            signingPrivateKeyData:
-                RelayNoctwebHostStore.generateSigningPrivateKey()
+            signingKey:
+                MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
         try hostStore.load()
         let host = RelayServer(
@@ -247,7 +247,7 @@ final class ManualFederationPeerTests: XCTestCase {
                 federation: federation,
                 noctwebRelaySuffix: suffix
             ),
-            relayIdentity: try RelayIdentityKeyMaterialV1.generate(),
+            relayIdentity: try RelayIdentityKeyMaterialV2.generate(),
             noctwebHostStore: hostStore
         )
         let hostEndpoint = try await startOnLoopback(
@@ -277,8 +277,8 @@ final class ManualFederationPeerTests: XCTestCase {
             return XCTFail("Expected the host relay's signed identity.")
         }
         let response = try await RelayClient(endpoint: receiverEndpoint).send(
-            .claimNoctwebNamespaceV1(
-                NoctwebNamespaceClaimRequestV1(identity: identity)
+            .claimNoctwebNamespaceV2(
+                NoctwebNamespaceClaimRequestV2(identity: identity)
             )
         )
         XCTAssertNotNil(response.successBody)
@@ -293,7 +293,7 @@ final class ManualFederationPeerTests: XCTestCase {
             name: "manual-rotation-admission"
         )
         let suffix = NoctwebRelaySuffixV1(rawValue: ".rotatedpeer")!
-        let ownerKey = try RelayIdentityKeyMaterialV1.generate()
+        let ownerKey = try RelayIdentityKeyMaterialV2.generate()
         let owner = RelayServer(
             store: RelayStore(storeURL: nil),
             configuration: RelayConfiguration(
@@ -327,12 +327,12 @@ final class ManualFederationPeerTests: XCTestCase {
               let ownerIdentity = info.relayIdentity else {
             return XCTFail("Expected the allowed owner's signed identity.")
         }
-        let claim = try await client.send(.claimNoctwebNamespaceV1(
-            NoctwebNamespaceClaimRequestV1(identity: ownerIdentity)
+        let claim = try await client.send(.claimNoctwebNamespaceV2(
+            NoctwebNamespaceClaimRequestV2(identity: ownerIdentity)
         ))
         XCTAssertNotNil(claim.successBody)
 
-        let successorKey = try RelayIdentityKeyMaterialV1.generate()
+        let successorKey = try RelayIdentityKeyMaterialV2.generate()
         let successor = try namespaceClaim(
             key: successorKey,
             federation: federation,
@@ -340,14 +340,14 @@ final class ManualFederationPeerTests: XCTestCase {
             endpoint: receiverEndpoint,
             sequence: ownerIdentity.claim.sequence + 1
         )
-        let rotation = try RelayIdentityRotationV1.signed(
+        let rotation = try RelayIdentityRotationV2.signed(
             from: ownerKey,
             to: successorKey,
             sequence: ownerIdentity.claim.sequence + 1,
             issuedAt: Date()
         )
-        let response = try await client.send(.rotateNoctwebNamespaceV1(
-            NoctwebNamespaceRotationRequestV1(
+        let response = try await client.send(.rotateNoctwebNamespaceV2(
+            NoctwebNamespaceRotationRequestV2(
                 rotation: rotation,
                 newIdentity: successor
             )
@@ -380,8 +380,8 @@ final class ManualFederationPeerTests: XCTestCase {
             endpoint: successorEndpoint,
             sequence: ownerIdentity.claim.sequence + 1
         )
-        let admittedResponse = try await client.send(.rotateNoctwebNamespaceV1(
-            NoctwebNamespaceRotationRequestV1(
+        let admittedResponse = try await client.send(.rotateNoctwebNamespaceV2(
+            NoctwebNamespaceRotationRequestV2(
                 rotation: rotation,
                 newIdentity: admittedSuccessor
             )
@@ -423,14 +423,14 @@ final class ManualFederationPeerTests: XCTestCase {
         )
         let hostStore = try RelayNoctwebHostStore(
             directoryURL: nil,
-            signingPrivateKeyData:
-                RelayNoctwebHostStore.generateSigningPrivateKey()
+            signingKey:
+                MLDSAAlgorithm.mlDsa87.generateKeyPair()
         )
         try hostStore.load()
         let source = RelayServer(
             store: RelayStore(storeURL: nil, temporalBucketSeconds: 0),
             configuration: sourceConfiguration,
-            relayIdentity: try RelayIdentityKeyMaterialV1.generate(),
+            relayIdentity: try RelayIdentityKeyMaterialV2.generate(),
             noctwebHostStore: hostStore
         )
         let destination = RelayServer(
@@ -669,12 +669,12 @@ final class ManualFederationPeerTests: XCTestCase {
     }
 
     private func namespaceClaim(
-        key: RelayIdentityKeyMaterialV1,
+        key: RelayIdentityKeyMaterialV2,
         federation: FederationDescriptor,
         suffix: NoctwebRelaySuffixV1,
         endpoint: RelayEndpoint,
         sequence: Int? = nil
-    ) throws -> SignedRelayIdentityClaimV1 {
+    ) throws -> SignedRelayIdentityClaimV2 {
         let configuration = RelayConfiguration(
             kind: .standard,
             federation: federation

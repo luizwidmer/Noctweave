@@ -95,7 +95,7 @@ public struct OpenFederationDHTDiscoveryEngine {
     public mutating func refresh(
         transport: OpenFederationDHTTransport?,
         localEndpoint: RelayEndpoint?,
-        signingKey: SigningKeyPair?,
+        signingKey: MLDSAKeyPair?,
         now: Date = Date()
     ) async throws -> OpenFederationDHTDiscoveryCycleResult {
         let configuration = cache.configuration

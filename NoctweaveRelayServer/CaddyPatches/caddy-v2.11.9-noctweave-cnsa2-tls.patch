@@ -1,0 +1,56 @@
+--- a/modules/caddytls/connpolicy.go
++++ b/modules/caddytls/connpolicy.go
+@@ -209,6 +209,9 @@
+ 	// The list of elliptic curves to support. Caddy's
+ 	// defaults are modern and secure.
+ 	Curves []string `json:"curves,omitempty"`
++
++	// NoctweaveCNSA2 pins the server-authenticated Noctweave CNSA 2.0 TLS profile.
++	NoctweaveCNSA2 bool `json:"noctweave_cnsa2,omitempty"`
+ 
+ 	// Protocols to use for Application-Layer Protocol
+ 	// Negotiation (ALPN) during the handshake.
+@@ -399,6 +402,20 @@
+ 			ProtocolName(cfg.MinVersion), ProtocolName(cfg.MaxVersion))
+ 	}
+ 
++	if p.NoctweaveCNSA2 {
++		if len(p.Curves) != 0 || len(p.CipherSuites) != 0 || p.ProtocolMin != "" || p.ProtocolMax != "" ||
++			p.ClientAuthentication != nil || p.InsecureSecretsLog != "" {
++			return fmt.Errorf("noctweave_cnsa2 cannot be combined with TLS protocol, cipher, curve, client authentication, or key logging overrides")
++		}
++		cfg.NoctweaveCNSA2 = true
++		cfg.MinVersion, cfg.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
++		cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
++		cfg.SessionTicketsDisabled = true
++		cfg.NextProtos = slices.DeleteFunc(slices.Clone(cfg.NextProtos), func(protocol string) bool {
++			return protocol == acmez.ACMETLS1Protocol
++		})
++	}
++
+ 	// client authentication
+ 	if p.ClientAuthentication != nil {
+ 		if err := p.ClientAuthentication.provision(ctx); err != nil {
+@@ -460,6 +477,7 @@
+ func (p ConnectionPolicy) SettingsEmpty() bool {
+ 	return p.CertSelection == nil &&
+ 		p.CipherSuites == nil &&
++		!p.NoctweaveCNSA2 &&
+ 		p.Curves == nil &&
+ 		p.ALPN == nil &&
+ 		p.ProtocolMin == "" &&
+--- a/caddyconfig/httpcaddyfile/builtins.go
++++ b/caddyconfig/httpcaddyfile/builtins.go
+@@ -232,6 +232,12 @@
+ 				}
+ 				cp.CipherSuites = append(cp.CipherSuites, h.Val())
+ 			}
++
++		case "noctweave_cnsa2":
++			if h.NextArg() {
++				return nil, h.ArgErr()
++			}
++			cp.NoctweaveCNSA2 = true
+ 
+ 		case "curves":
+ 			for h.NextArg() {

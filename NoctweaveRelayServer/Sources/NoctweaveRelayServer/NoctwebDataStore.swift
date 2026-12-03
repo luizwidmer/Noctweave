@@ -28,12 +28,12 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         enum Kind: String, Codable { case put, delete }
         let kind: Kind
         let fingerprint: Data
-        let record: NoctwebDataRecordV1?
-        let deleteReceipt: NoctwebDataDeleteReceiptV1?
+        let record: NoctwebDataRecordV2?
+        let deleteReceipt: NoctwebDataDeleteReceiptV2?
         let createdAt: Date
 
         var isStructurallyValid: Bool {
-            fingerprint.count == 32
+            fingerprint.count == SHA384.byteCount
                 && noctwebDataReplayDateIsCanonical(createdAt)
                 && ((kind == .put && record?.isStructurallyValid == true && deleteReceipt == nil)
                     || (kind == .delete && record == nil && deleteReceipt != nil))
@@ -41,32 +41,32 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
     }
 
     private struct DatabaseState: Codable {
-        let origin: NoctwebDataOriginV1
-        let collections: [String: NoctwebDataCollectionV1]
+        let origin: NoctwebDataOriginV2
+        let collections: [String: NoctwebDataCollectionV2]
         var accounts: [String: Data]
-        var records: [String: NoctwebDataRecordV1]
+        var records: [String: NoctwebDataRecordV2]
         var mutationReplays: [String: MutationReplay]
 
         var isStructurallyValid: Bool {
             origin.isStructurallyValid
                 && !collections.isEmpty
-                && collections.count <= NoctwebDataV1.maximumCollections
+                && collections.count <= NoctwebDataV2.maximumCollections
                 && collections.allSatisfy { $0.key == $0.value.name && $0.value.isStructurallyValid }
-                && accounts.count <= NoctwebDataV1.maximumAccountsPerDatabase
+                && accounts.count <= NoctwebDataV2.maximumAccountsPerDatabase
                 && accounts.allSatisfy {
-                    $0.value.count == NoctwebDataV1.accountPublicKeyBytes
-                        && $0.key == NoctwebDataAccountRegisterRequestV1.accountID(
+                    $0.value.count == NoctwebDataV2.accountPublicKeyBytes
+                        && $0.key == NoctwebDataAccountRegisterRequestV2.accountID(
                             databaseID: origin.databaseID,
                             publicKey: $0.value
                         )
                 }
-                && records.count <= NoctwebDataV1.maximumRecordsPerDatabase
+                && records.count <= NoctwebDataV2.maximumRecordsPerDatabase
                 && records.allSatisfy { $0.key == Self.recordKey($0.value.collection, $0.value.ownerAccountID, $0.value.recordID) && $0.value.databaseID == origin.databaseID && $0.value.isStructurallyValid }
                 && records.values.reduce(0, {
                     $0 + RelayNoctwebDataStore.recordStorageBytes($1)
-                }) <= NoctwebDataV1.maximumDatabaseBytes
-                && mutationReplays.count <= NoctwebDataV1.maximumMutationReplayEntries
-                && RelayNoctwebDataStore.replayBytes(mutationReplays) <= NoctwebDataV1.maximumMutationReplayBytes
+                }) <= NoctwebDataV2.maximumDatabaseBytes
+                && mutationReplays.count <= NoctwebDataV2.maximumMutationReplayEntries
+                && RelayNoctwebDataStore.replayBytes(mutationReplays) <= NoctwebDataV2.maximumMutationReplayBytes
                 && mutationReplays.values.allSatisfy(\.isStructurallyValid)
         }
 
@@ -76,8 +76,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
     // The raw quota includes record/provenance bytes. JSON/Base64 persistence
     // needs bounded headroom for encoding plus replay and account registries.
     private static let maximumPersistedDatabaseBytes = 128 * 1_024 * 1_024
-    private static let tableName = "noctweb_data_databases_v2"
-    private static let legacyTableName = "noctweb_data_service_v1"
+    private static let tableName = "noctweb_data_databases_v3"
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private let queue = DispatchQueue(label: "noctweave.noctweb.data-store")
@@ -95,9 +94,6 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             try openDatabase(at: fileURL, into: &database)
             defer { sqlite3_close(database) }
             guard let database else { throw RelayNoctwebDataStoreError.corruptPersistence }
-            guard try !legacySnapshotExists(in: database) else {
-                throw RelayNoctwebDataStoreError.corruptPersistence
-            }
             try ensureTable(in: database)
             let sql = "SELECT database_id, state FROM \(Self.tableName) ORDER BY database_id ASC;"
             var statement: OpaquePointer?
@@ -112,7 +108,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                 let step = sqlite3_step(statement)
                 if step == SQLITE_DONE { break }
                 guard step == SQLITE_ROW,
-                      loaded.count < NoctwebDataV1.maximumDatabases,
+                      loaded.count < NoctwebDataV2.maximumDatabases,
                       let rawID = sqlite3_column_text(statement, 0),
                       let databaseID = String(
                         validatingUTF8: UnsafeRawPointer(rawID)
@@ -123,7 +119,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                 let count = Int(sqlite3_column_bytes(statement, 1))
                 guard count > 0,
                       count <= Self.maximumPersistedDatabaseBytes,
-                      count <= NoctwebDataV1.maximumTotalDataBytes - loadedTotalBytes,
+                      count <= NoctwebDataV2.maximumTotalDataBytes - loadedTotalBytes,
                       let bytes = sqlite3_column_blob(statement, 1) else {
                     throw RelayNoctwebDataStoreError.corruptPersistence
                 }
@@ -143,20 +139,20 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    func createDatabase(_ request: NoctwebDataDatabaseCreateRequestV1) throws -> NoctwebDataDatabaseReceiptV1 {
+    func createDatabase(_ request: NoctwebDataDatabaseCreateRequestV2) throws -> NoctwebDataDatabaseReceiptV2 {
         try queue.sync {
-            guard request.isStructurallyValid, request.verifyPublisherSignature() else { throw RelayNoctwebDataStoreError.authenticationRequired }
+            guard try request.verifyPublisherSignatureThrowing() else { throw RelayNoctwebDataStoreError.authenticationRequired }
             let databaseID = request.origin.databaseID
             if let existing = databases[databaseID] {
                 guard existing.origin == request.origin,
                       Array(existing.collections.values).sorted(by: { $0.name < $1.name }) == request.collections else { throw RelayNoctwebDataStoreError.conflict }
-                return NoctwebDataDatabaseReceiptV1(databaseID: databaseID, created: false)
+                return NoctwebDataDatabaseReceiptV2(databaseID: databaseID, created: false)
             }
-            guard databases.count < NoctwebDataV1.maximumDatabases else { throw RelayNoctwebDataStoreError.capacityExceeded }
+            guard databases.count < NoctwebDataV2.maximumDatabases else { throw RelayNoctwebDataStoreError.capacityExceeded }
             let publisherDatabaseCount = databases.values.reduce(into: 0) { count, database in
                 if database.origin.publisherID == request.origin.publisherID { count += 1 }
             }
-            guard publisherDatabaseCount < NoctwebDataV1.maximumDatabasesPerPublisher else { throw RelayNoctwebDataStoreError.capacityExceeded }
+            guard publisherDatabaseCount < NoctwebDataV2.maximumDatabasesPerPublisher else { throw RelayNoctwebDataStoreError.capacityExceeded }
             let previous = databases
             databases[databaseID] = DatabaseState(
                 origin: request.origin,
@@ -164,29 +160,29 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                 accounts: [:], records: [:], mutationReplays: [:]
             )
             do { try saveDatabaseLocked(databaseID) } catch { databases = previous; throw error }
-            return NoctwebDataDatabaseReceiptV1(databaseID: databaseID, created: true)
+            return NoctwebDataDatabaseReceiptV2(databaseID: databaseID, created: true)
         }
     }
 
-    func registerAccount(_ request: NoctwebDataAccountRegisterRequestV1) throws -> NoctwebDataAccountReceiptV1 {
+    func registerAccount(_ request: NoctwebDataAccountRegisterRequestV2) throws -> NoctwebDataAccountReceiptV2 {
         try queue.sync {
             guard request.isStructurallyValid else { throw RelayNoctwebDataStoreError.invalidRequest }
             guard var database = databases[request.databaseID] else { throw RelayNoctwebDataStoreError.databaseUnavailable }
             guard try request.verifyAccountSignatureThrowing() else { throw RelayNoctwebDataStoreError.authenticationRequired }
             if let existing = database.accounts[request.accountID] {
                 guard existing == request.accountSigningPublicKey else { throw RelayNoctwebDataStoreError.conflict }
-                return NoctwebDataAccountReceiptV1(databaseID: request.databaseID, accountID: request.accountID, created: false)
+                return NoctwebDataAccountReceiptV2(databaseID: request.databaseID, accountID: request.accountID, created: false)
             }
-            guard database.accounts.count < NoctwebDataV1.maximumAccountsPerDatabase else { throw RelayNoctwebDataStoreError.capacityExceeded }
+            guard database.accounts.count < NoctwebDataV2.maximumAccountsPerDatabase else { throw RelayNoctwebDataStoreError.capacityExceeded }
             database.accounts[request.accountID] = request.accountSigningPublicKey
             let previous = databases[request.databaseID]
             databases[request.databaseID] = database
             do { try saveDatabaseLocked(request.databaseID) } catch { databases[request.databaseID] = previous; throw error }
-            return NoctwebDataAccountReceiptV1(databaseID: request.databaseID, accountID: request.accountID, created: true)
+            return NoctwebDataAccountReceiptV2(databaseID: request.databaseID, accountID: request.accountID, created: true)
         }
     }
 
-    func putRecord(_ request: NoctwebDataRecordPutRequestV1, now: Date = Date()) throws -> NoctwebDataRecordV1 {
+    func putRecord(_ request: NoctwebDataRecordPutRequestV2, now: Date = Date()) throws -> NoctwebDataRecordV2 {
         try queue.sync {
             guard request.isStructurallyValid else { throw RelayNoctwebDataStoreError.invalidRequest }
             guard var database = databases[request.databaseID] else { throw RelayNoctwebDataStoreError.databaseUnavailable }
@@ -194,8 +190,8 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             let timestamp = canonicalDate(now)
             pruneMutationReplays(in: &database, now: timestamp)
             let replayKey = hex(request.idempotencyKey)
-            let fingerprint = mutationFingerprint(NoctwebDataTranscriptV1.putRecord(request), request.authorization.signature)
-            try verify(request.authorization, transcript: NoctwebDataTranscriptV1.putRecord(request), in: database, now: timestamp)
+            let fingerprint = mutationFingerprint(NoctwebDataTranscriptV2.putRecord(request), request.authorization.signature)
+            try verify(request.authorization, transcript: NoctwebDataTranscriptV2.putRecord(request), in: database, now: timestamp)
             if let replay = database.mutationReplays[replayKey] {
                 guard replay.kind == .put, replay.fingerprint == fingerprint, let record = replay.record else { throw RelayNoctwebDataStoreError.conflict }
                 return record
@@ -210,10 +206,10 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             }
             try authorizeWrite(policy.writePolicy, authorization: request.authorization, requestedOwner: request.ownerAccountID, existingOwner: existing?.ownerAccountID, database: database)
             if existing == nil {
-                guard database.records.count < NoctwebDataV1.maximumRecordsPerDatabase else { throw RelayNoctwebDataStoreError.capacityExceeded }
+                guard database.records.count < NoctwebDataV2.maximumRecordsPerDatabase else { throw RelayNoctwebDataStoreError.capacityExceeded }
             }
             let actorSigningPublicKey = try signingPublicKey(for: request.authorization, in: database)
-            let provenance = NoctwebDataRecordProvenanceV1(
+            let provenance = NoctwebDataRecordProvenanceV2(
                 actorKind: request.authorization.actorKind,
                 actorID: request.authorization.actorID,
                 actorSigningPublicKey: actorSigningPublicKey,
@@ -223,7 +219,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                 expectedRevision: request.expectedRevision,
                 signature: request.authorization.signature
             )
-            let record = NoctwebDataRecordV1(
+            let record = NoctwebDataRecordV2(
                 databaseID: request.databaseID, collection: request.collection, recordID: request.recordID,
                 ownerAccountID: request.ownerAccountID, payload: request.payload,
                 revision: (existing?.revision ?? 0) + 1, createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
@@ -236,7 +232,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             let replacedBytes = existing.map(Self.recordStorageBytes) ?? 0
             let recordBytes = Self.recordStorageBytes(record)
             guard currentBytes - replacedBytes + recordBytes
-                    <= NoctwebDataV1.maximumDatabaseBytes else {
+                    <= NoctwebDataV2.maximumDatabaseBytes else {
                 throw RelayNoctwebDataStoreError.capacityExceeded
             }
             if let owner = request.ownerAccountID {
@@ -247,9 +243,9 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                     $0 + Self.recordStorageBytes($1)
                 }
                 guard ownerRecords.count - (existing == nil ? 0 : 1) + 1
-                        <= NoctwebDataV1.maximumRecordsPerOwner,
+                        <= NoctwebDataV2.maximumRecordsPerOwner,
                       ownerBytes - replacedBytes + recordBytes
-                        <= NoctwebDataV1.maximumBytesPerOwner else {
+                        <= NoctwebDataV2.maximumBytesPerOwner else {
                     throw RelayNoctwebDataStoreError.capacityExceeded
                 }
             }
@@ -264,14 +260,14 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    func getRecord(_ request: NoctwebDataRecordGetRequestV1, now: Date = Date()) throws -> NoctwebDataRecordV1 {
+    func getRecord(_ request: NoctwebDataRecordGetRequestV2, now: Date = Date()) throws -> NoctwebDataRecordV2 {
         try queue.sync {
             guard request.isStructurallyValid else { throw RelayNoctwebDataStoreError.invalidRequest }
             guard let database = databases[request.databaseID] else { throw RelayNoctwebDataStoreError.databaseUnavailable }
             guard let policy = database.collections[request.collection] else { throw RelayNoctwebDataStoreError.collectionUnavailable }
             let timestamp = canonicalDate(now)
             if let authorization = request.authorization {
-                try verify(authorization, transcript: NoctwebDataTranscriptV1.getRecord(request), in: database, now: timestamp)
+                try verify(authorization, transcript: NoctwebDataTranscriptV2.getRecord(request), in: database, now: timestamp)
                 try consumeReadAuthorization(authorization, databaseID: request.databaseID, now: timestamp)
             }
             let owner = try resolvedReadOwner(policy.readPolicy, requestedOwner: request.ownerAccountID, authorization: request.authorization, database: database)
@@ -281,14 +277,14 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    func listRecords(_ request: NoctwebDataRecordListRequestV1, now: Date = Date()) throws -> NoctwebDataRecordListV1 {
+    func listRecords(_ request: NoctwebDataRecordListRequestV2, now: Date = Date()) throws -> NoctwebDataRecordListV2 {
         try queue.sync {
             guard request.isStructurallyValid else { throw RelayNoctwebDataStoreError.invalidRequest }
             guard let database = databases[request.databaseID] else { throw RelayNoctwebDataStoreError.databaseUnavailable }
             guard let policy = database.collections[request.collection] else { throw RelayNoctwebDataStoreError.collectionUnavailable }
             let timestamp = canonicalDate(now)
             if let authorization = request.authorization {
-                try verify(authorization, transcript: NoctwebDataTranscriptV1.listRecords(request), in: database, now: timestamp)
+                try verify(authorization, transcript: NoctwebDataTranscriptV2.listRecords(request), in: database, now: timestamp)
                 try consumeReadAuthorization(authorization, databaseID: request.databaseID, now: timestamp)
             }
             let owner = try resolvedReadOwner(policy.readPolicy, requestedOwner: request.ownerAccountID, authorization: request.authorization, database: database)
@@ -298,11 +294,11 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
                 .filter { (try? authorizeRead(policy.readPolicy, authorization: request.authorization, owner: $0.ownerAccountID, database: database)) != nil }
             let selected = Array(candidates.prefix(request.limit))
             let next = candidates.count > selected.count ? selected.last?.recordID : nil
-            return NoctwebDataRecordListV1(records: selected, nextCursor: next)
+            return NoctwebDataRecordListV2(records: selected, nextCursor: next)
         }
     }
 
-    func deleteRecord(_ request: NoctwebDataRecordDeleteRequestV1, now: Date = Date()) throws -> NoctwebDataDeleteReceiptV1 {
+    func deleteRecord(_ request: NoctwebDataRecordDeleteRequestV2, now: Date = Date()) throws -> NoctwebDataDeleteReceiptV2 {
         try queue.sync {
             guard request.isStructurallyValid else { throw RelayNoctwebDataStoreError.invalidRequest }
             guard var database = databases[request.databaseID] else { throw RelayNoctwebDataStoreError.databaseUnavailable }
@@ -310,8 +306,8 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             let timestamp = canonicalDate(now)
             pruneMutationReplays(in: &database, now: timestamp)
             let replayKey = hex(request.idempotencyKey)
-            let fingerprint = mutationFingerprint(NoctwebDataTranscriptV1.deleteRecord(request), request.authorization.signature)
-            try verify(request.authorization, transcript: NoctwebDataTranscriptV1.deleteRecord(request), in: database, now: timestamp)
+            let fingerprint = mutationFingerprint(NoctwebDataTranscriptV2.deleteRecord(request), request.authorization.signature)
+            try verify(request.authorization, transcript: NoctwebDataTranscriptV2.deleteRecord(request), in: database, now: timestamp)
             if let replay = database.mutationReplays[replayKey] {
                 guard replay.kind == .delete, replay.fingerprint == fingerprint, let receipt = replay.deleteReceipt else { throw RelayNoctwebDataStoreError.conflict }
                 return receipt
@@ -320,7 +316,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             let key = DatabaseState.recordKey(request.collection, owner, request.recordID)
             guard let record = database.records[key], record.revision == request.expectedRevision else { throw RelayNoctwebDataStoreError.conflict }
             try authorizeWrite(policy.writePolicy, authorization: request.authorization, requestedOwner: record.ownerAccountID, existingOwner: record.ownerAccountID, database: database)
-            let receipt = NoctwebDataDeleteReceiptV1(
+            let receipt = NoctwebDataDeleteReceiptV2(
                 databaseID: request.databaseID,
                 collection: request.collection,
                 recordID: request.recordID,
@@ -338,23 +334,23 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    private func verify(_ authorization: NoctwebDataAuthorizationV1, transcript: Data, in database: DatabaseState, now: Date) throws {
-        let earliestAccepted = now.addingTimeInterval(-TimeInterval(NoctwebDataV1.authorizationClockSkewSeconds))
-        let latestAccepted = now.addingTimeInterval(TimeInterval(NoctwebDataV1.maximumAuthorizationLifetimeSeconds))
+    private func verify(_ authorization: NoctwebDataAuthorizationV2, transcript: Data, in database: DatabaseState, now: Date) throws {
+        let earliestAccepted = now.addingTimeInterval(-TimeInterval(NoctwebDataV2.authorizationClockSkewSeconds))
+        let latestAccepted = now.addingTimeInterval(TimeInterval(NoctwebDataV2.maximumAuthorizationLifetimeSeconds))
         guard authorization.expiresAt >= earliestAccepted,
               authorization.expiresAt <= latestAccepted else { throw RelayNoctwebDataStoreError.authenticationRequired }
-        switch authorization.actorKind {
-        case .publisher:
-            guard authorization.actorID == database.origin.publisherID,
-                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: database.origin.publisherSigningPublicKey),
-                  key.isValidSignature(authorization.signature, for: transcript) else { throw RelayNoctwebDataStoreError.authenticationRequired }
-        case .account:
-            guard let key = database.accounts[authorization.actorID] else { throw RelayNoctwebDataStoreError.accountUnavailable }
-            guard try OQSSignatureVerifier.shared.verifyThrowing(signature: authorization.signature, data: transcript, publicKey: key) else { throw RelayNoctwebDataStoreError.authenticationRequired }
+        let key = try signingPublicKey(for: authorization, in: database)
+        guard try OQSSignatureVerifier.shared.verifyThrowing(
+            signature: authorization.signature,
+            data: transcript,
+            publicKey: key,
+            algorithm: NoctwebDataV2.signingAlgorithm
+        ) else {
+            throw RelayNoctwebDataStoreError.authenticationRequired
         }
     }
 
-    private func signingPublicKey(for authorization: NoctwebDataAuthorizationV1, in database: DatabaseState) throws -> Data {
+    private func signingPublicKey(for authorization: NoctwebDataAuthorizationV2, in database: DatabaseState) throws -> Data {
         switch authorization.actorKind {
         case .publisher:
             guard authorization.actorID == database.origin.publisherID else { throw RelayNoctwebDataStoreError.authenticationRequired }
@@ -365,7 +361,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    private func consumeReadAuthorization(_ authorization: NoctwebDataAuthorizationV1, databaseID: String, now: Date) throws {
+    private func consumeReadAuthorization(_ authorization: NoctwebDataAuthorizationV2, databaseID: String, now: Date) throws {
         consumedReadAuthorizations = consumedReadAuthorizations.filter { $0.value >= now }
         let scope = databaseID + "\u{0}" + authorization.actorID + "\u{0}"
         let key = scope + hex(authorization.nonce)
@@ -376,11 +372,11 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             throw RelayNoctwebDataStoreError.capacityExceeded
         }
         consumedReadAuthorizations[key] = authorization.expiresAt.addingTimeInterval(
-            TimeInterval(NoctwebDataV1.authorizationClockSkewSeconds)
+            TimeInterval(NoctwebDataV2.authorizationClockSkewSeconds)
         )
     }
 
-    private func resolvedReadOwner(_ policy: NoctwebDataReadPolicyV1, requestedOwner: String?, authorization: NoctwebDataAuthorizationV1?, database: DatabaseState) throws -> String? {
+    private func resolvedReadOwner(_ policy: NoctwebDataReadPolicyV2, requestedOwner: String?, authorization: NoctwebDataAuthorizationV2?, database: DatabaseState) throws -> String? {
         switch policy {
         case .publicRead:
             return requestedOwner
@@ -401,7 +397,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    private func resolvedWriteOwner(_ policy: NoctwebDataWritePolicyV1, requestedOwner: String?, authorization: NoctwebDataAuthorizationV1, database: DatabaseState) throws -> String? {
+    private func resolvedWriteOwner(_ policy: NoctwebDataWritePolicyV2, requestedOwner: String?, authorization: NoctwebDataAuthorizationV2, database: DatabaseState) throws -> String? {
         switch policy {
         case .publisher:
             guard authorization.actorKind == .publisher,
@@ -421,7 +417,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    private func authorizeRead(_ policy: NoctwebDataReadPolicyV1, authorization: NoctwebDataAuthorizationV1?, owner: String?, database: DatabaseState) throws {
+    private func authorizeRead(_ policy: NoctwebDataReadPolicyV2, authorization: NoctwebDataAuthorizationV2?, owner: String?, database: DatabaseState) throws {
         switch policy {
         case .publicRead: return
         case .owner:
@@ -432,7 +428,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    private func authorizeWrite(_ policy: NoctwebDataWritePolicyV1, authorization: NoctwebDataAuthorizationV1, requestedOwner: String?, existingOwner: String?, database: DatabaseState) throws {
+    private func authorizeWrite(_ policy: NoctwebDataWritePolicyV2, authorization: NoctwebDataAuthorizationV2, requestedOwner: String?, existingOwner: String?, database: DatabaseState) throws {
         if existingOwner != nil && requestedOwner != existingOwner { throw RelayNoctwebDataStoreError.conflict }
         if let requestedOwner, database.accounts[requestedOwner] == nil { throw RelayNoctwebDataStoreError.accountUnavailable }
         switch policy {
@@ -447,15 +443,15 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
     }
 
     private func pruneMutationReplays(in database: inout DatabaseState, now: Date) {
-        let cutoff = now.addingTimeInterval(-TimeInterval(NoctwebDataV1.mutationReplayLifetimeSeconds))
+        let cutoff = now.addingTimeInterval(-TimeInterval(NoctwebDataV2.mutationReplayLifetimeSeconds))
         database.mutationReplays = database.mutationReplays.filter { $0.value.createdAt >= cutoff }
     }
 
     private static func mutationReplayBoundsAreValid(
         _ replays: [String: MutationReplay]
     ) -> Bool {
-        replays.count <= NoctwebDataV1.maximumMutationReplayEntries
-            && replayBytes(replays) <= NoctwebDataV1.maximumMutationReplayBytes
+        replays.count <= NoctwebDataV2.maximumMutationReplayEntries
+            && replayBytes(replays) <= NoctwebDataV2.maximumMutationReplayBytes
     }
 
     private static func replayBytes(_ replays: [String: MutationReplay]) -> Int {
@@ -467,7 +463,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
     }
 
     private static func deleteReceiptStorageBytes(
-        _ receipt: NoctwebDataDeleteReceiptV1
+        _ receipt: NoctwebDataDeleteReceiptV2
     ) -> Int {
         receipt.databaseID.utf8.count
             + receipt.collection.utf8.count
@@ -476,7 +472,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
             + 64
     }
 
-    private static func recordStorageBytes(_ record: NoctwebDataRecordV1) -> Int {
+    private static func recordStorageBytes(_ record: NoctwebDataRecordV2) -> Int {
         record.databaseID.utf8.count
             + record.collection.utf8.count
             + record.recordID.utf8.count
@@ -500,7 +496,7 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
         let replacedBytes = encodedBytesByDatabase[databaseID] ?? 0
         let otherBytes = encodedBytesByDatabase.values.reduce(0, +) - replacedBytes
-        guard data.count <= NoctwebDataV1.maximumTotalDataBytes - otherBytes else {
+        guard data.count <= NoctwebDataV2.maximumTotalDataBytes - otherBytes else {
             throw RelayNoctwebDataStoreError.capacityExceeded
         }
         guard let fileURL else {
@@ -511,9 +507,6 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         try openDatabase(at: fileURL, into: &database)
         defer { sqlite3_close(database) }
         guard let database else { throw RelayNoctwebDataStoreError.corruptPersistence }
-        guard try !legacySnapshotExists(in: database) else {
-            throw RelayNoctwebDataStoreError.corruptPersistence
-        }
         try ensureTable(in: database)
         let sql = """
         INSERT INTO \(Self.tableName) (database_id, state)
@@ -574,39 +567,13 @@ final class RelayNoctwebDataStore: @unchecked Sendable {
         }
     }
 
-    /// A v1 snapshot contains relay-visible plaintext and no retained author
-    /// proof. The relay has no application encryption keys, so it cannot safely
-    /// migrate that state into the hardened format. Fail closed when data is
-    /// present rather than silently dropping or re-serving it.
-    private func legacySnapshotExists(in database: OpaquePointer) throws -> Bool {
-        let tableSQL = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;"
-        var tableStatement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, tableSQL, -1, &tableStatement, nil) == SQLITE_OK,
-              let tableStatement else {
-            throw RelayNoctwebDataStoreError.corruptPersistence
-        }
-        defer { sqlite3_finalize(tableStatement) }
-        guard sqlite3_bind_text(tableStatement, 1, Self.legacyTableName, -1, Self.transient) == SQLITE_OK else {
-            throw RelayNoctwebDataStoreError.corruptPersistence
-        }
-        let tableStep = sqlite3_step(tableStatement)
-        if tableStep == SQLITE_DONE { return false }
-        guard tableStep == SQLITE_ROW else { throw RelayNoctwebDataStoreError.corruptPersistence }
-
-        let snapshotSQL = "SELECT 1 FROM \(Self.legacyTableName) WHERE singleton = 1 AND length(snapshot) > 0 LIMIT 1;"
-        var snapshotStatement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, snapshotSQL, -1, &snapshotStatement, nil) == SQLITE_OK,
-              let snapshotStatement else {
-            throw RelayNoctwebDataStoreError.corruptPersistence
-        }
-        defer { sqlite3_finalize(snapshotStatement) }
-        let snapshotStep = sqlite3_step(snapshotStatement)
-        if snapshotStep == SQLITE_ROW { return true }
-        guard snapshotStep == SQLITE_DONE else { throw RelayNoctwebDataStoreError.corruptPersistence }
-        return false
-    }
-
     private func canonicalDate(_ value: Date) -> Date { Date(timeIntervalSince1970: floor(value.timeIntervalSince1970)) }
-    private func mutationFingerprint(_ transcript: Data, _ signature: Data) -> Data { var data = transcript; data.append(signature); return Data(SHA256.hash(data: data)) }
+    private func mutationFingerprint(_ transcript: Data, _ signature: Data) -> Data {
+        var data = Data("org.noctweave.noctweb/data-mutation-fingerprint/v2".utf8)
+        data.append(0)
+        data.append(transcript)
+        data.append(signature)
+        return Data(SHA384.hash(data: data))
+    }
     private func hex(_ value: Data) -> String { value.map { String(format: "%02x", $0) }.joined() }
 }

@@ -11,13 +11,97 @@ import Darwin
 struct NoctweaveCLI {
     static func main() async {
         do {
-            try await CommandRunner(arguments: Array(CommandLine.arguments.dropFirst())).run()
+            let floor = try DirectProfileFloor(environment: ProcessInfo.processInfo.environment)
+            try await CommandRunner(arguments: Array(CommandLine.arguments.dropFirst()), directProfileFloor: floor).run()
         } catch let error as CLIError {
             FileHandle.standardError.writeLine(error.message)
             exit(Int32(error.exitCode))
+        } catch let failure as DirectV5Delivery.Failure {
+            FileHandle.standardError.writeLine(directV5ErrorMessage(failure))
+            exit(1)
+        } catch let failure as DirectV5RouteRecoveryExchange.Failure {
+            FileHandle.standardError.writeLine(directV5RecoveryErrorMessage(failure))
+            exit(1)
         } catch {
             FileHandle.standardError.writeLine(error.localizedDescription)
             exit(1)
+        }
+    }
+
+    private static func directV5ErrorMessage(_ failure: DirectV5Delivery.Failure) -> String {
+        switch failure {
+        case .relayMismatch:
+            return "Use the relay endpoint recorded when the Direct v5 relationship was paired."
+        case .routeExpired:
+            return "The Direct v5 route lease is outside its active interval."
+        case .routeGap:
+            return "The Direct v5 receive route has a gap. If the relay lost retained messages, start `recover-v5-initiate` on this endpoint."
+        case .sessionUnavailable:
+            return "This persona has no active Direct v5 relationship with that UUID and installed routes."
+        case .conflictingTransaction:
+            return "This transaction UUID is already assigned to different message content or options."
+        case .sendPending:
+            return "Retry the unpublished transaction before queueing another message."
+        case .recoveryInProgress:
+            return "Resume the reserved Direct v5 recovery before doing delivery work."
+        case .missingRecoveryEnvelope:
+            return "Direct v5 recovery cannot proceed because required local delivery evidence is unavailable."
+        case .attachmentUnavailable:
+            return "No committed Direct v5 attachment matches that inbox counter. Run `inbox-v5` to list the available messages."
+        case .attachmentUploadExpired:
+            return "The unfinished attachment upload expired. Cancel it with `cancel-v5-attachment` before starting another send."
+        default:
+            return "Direct v5 delivery failed (\(failure))."
+        }
+    }
+
+    private static func directV5RecoveryErrorMessage(_ failure: DirectV5RouteRecoveryExchange.Failure) -> String {
+        switch failure {
+        case .insecureRelay:
+            return "Direct v5 recovery requires an HTTPS relay."
+        case .invitationRequired:
+            return "Reserve a Direct v5 recovery invitation with `recover-v5-initiate` or `recover-v5-accept` first."
+        case .conflictingInvitation:
+            return "This relationship already has a different reserved Direct v5 recovery invitation."
+        case .expired:
+            return "The Direct v5 recovery invitation expired. Run `recover-v5-resume` to determine which proof to exchange."
+        case .continuationUnavailable:
+            return "There is no Direct v5 recovery evidence available for this continuation."
+        case .invalidContinuation:
+            return "The Direct v5 recovery continuation failed authentication or did not match the reserved exchange."
+        case .abandonmentUnavailable:
+            return "No Direct v5 abandonment proof is available. Create one after the invitation expires while your grant is still unstaged."
+        case .invalidAbandonment:
+            return "The Direct v5 abandonment proof failed authentication or conflicts with the saved recovery state."
+        default:
+            return "Direct v5 route recovery failed (\(failure))."
+        }
+    }
+}
+
+private struct DirectProfileFloor {
+    static let environmentName = "NOCTWEAVE_CLI_MINIMUM_DIRECT_PROFILE"
+
+    init(environment: [String: String]) throws {
+        if let value = environment[Self.environmentName], value != "5" {
+            throw CLIError("\(Self.environmentName) must be 5 when set. This release requires Direct v5.")
+        }
+    }
+
+    func admits(_ command: String) -> Bool {
+        // Only these commands can run without invoking a legacy profile, even
+        // if a restored local state still contains pending legacy work.
+        switch command {
+        case "help", "--help", "-h", "init", "status", "relationships", "relationships-v5", "history",
+             "groups", "group-status", "group-events", "group-admissions", "burn-persona", "erase-local-state",
+             "endpoint", "health", "info", "pair-v5-relay", "send-v5", "sync-v5",
+             "send-v5-attachment", "retry-v5-attachment", "cancel-v5-attachment",
+             "maintain-v5", "receipt-v5", "inbox-v5", "fetch-v5-attachment", "ack-v5", "recover-v5-initiate",
+             "recover-v5-accept", "recover-v5-resume", "recover-v5-export", "recover-v5-import", "recover-v5-export-invitation",
+             "recover-v5-abandon", "recover-v5-export-abandonment", "recover-v5-import-abandonment", "replay-v5":
+            return true
+        default:
+            return false
         }
     }
 }
@@ -25,17 +109,33 @@ struct NoctweaveCLI {
 private struct CommandRunner {
     private static let maximumRawRequestBytes = 512 * 1_024
     private static let maximumSensitiveInputBytes = 8 * 1_024 * 1_024
+    private static let maximumDirectV5RecoveryInvitationBytes = 8_192
+    private static let directV5TestOptions: Set<String> = {
+        #if DEBUG
+        ["--allow-insecure-loopback"]
+        #else
+        []
+        #endif
+    }()
+    private static let directV5RouteOptions = directV5TestOptions.union([
+        "--relationship", "--relay", "--auth-file", "--state",
+    ])
     let arguments: [String]
+    let directProfileFloor: DirectProfileFloor
 
     func run() async throws {
         guard let command = arguments.first else {
             printHelp()
             return
         }
-        let options = try ParsedOptions(Array(arguments.dropFirst()))
-        if let allowed = Self.allowedOptions(for: command) {
-            try options.requireOnly(allowed)
+        guard let allowed = Self.allowedOptions(for: command) else {
+            throw CLIError("Unknown command: \(command). Run `NoctweaveCLI help`.")
         }
+        guard directProfileFloor.admits(command) else {
+            throw CLIError("`\(command)` is unavailable with Direct v5 enforced.")
+        }
+        let options = try ParsedOptions(Array(arguments.dropFirst()))
+        try options.requireOnly(allowed)
         switch command {
         case "help", "--help", "-h":
             printHelp()
@@ -48,10 +148,15 @@ private struct CommandRunner {
         case "attachment-download-fetch":
             try await fetchAttachmentDownload(options)
         case "relationships":
-            let client = try await headlessClient(options)
-            try writeJSON(await client.activePersona().relationships.map(
+            let state = try await loadState(stateStore(options))
+            try writeJSON(state.activePersona.relationships.map(
                 RelationshipStatusOutput.init
             ))
+        case "relationships-v5":
+            let state = try await loadState(stateStore(options))
+            try writeJSON(state.activeDirectV5Relationships)
+        case "history":
+            try await exportHistory(options)
         case "groups":
             try await listGroups(options)
         case "group-status":
@@ -66,6 +171,48 @@ private struct CommandRunner {
             try await completePairingAsOfferer(options)
         case "pair-accept":
             try await completePairingAsResponder(options)
+        case "pair-v5-relay":
+            try await pairDirectV5OverRelay(options)
+        case "send-v5":
+            try await sendDirectV5(options)
+        case "send-v5-attachment":
+            try await sendDirectV5Attachment(options)
+        case "retry-v5-attachment":
+            try await retryDirectV5Attachment(options)
+        case "cancel-v5-attachment":
+            try await cancelDirectV5Attachment(options)
+        case "sync-v5":
+            try await syncDirectV5(options)
+        case "maintain-v5":
+            try await maintainDirectV5(options)
+        case "receipt-v5":
+            try await publishDirectV5Receipt(options)
+        case "recover-v5-initiate":
+            try await writeDirectV5RecoveryInvitation(options, create: true)
+        case "recover-v5-export-invitation":
+            try await writeDirectV5RecoveryInvitation(options, create: false)
+        case "recover-v5-accept":
+            try await acceptDirectV5Recovery(options)
+        case "recover-v5-resume":
+            try await resumeDirectV5Recovery(options)
+        case "recover-v5-export":
+            try await exportDirectV5RecoveryContinuation(options)
+        case "recover-v5-import":
+            try await importDirectV5RecoveryContinuation(options)
+        case "recover-v5-abandon":
+            try await writeDirectV5RecoveryAbandonment(options, create: true)
+        case "recover-v5-export-abandonment":
+            try await writeDirectV5RecoveryAbandonment(options, create: false)
+        case "recover-v5-import-abandonment":
+            try await importDirectV5RecoveryAbandonment(options)
+        case "replay-v5":
+            try await replayDirectV5Messages(options)
+        case "inbox-v5":
+            try await exportDirectV5Inbox(options)
+        case "fetch-v5-attachment":
+            try await fetchDirectV5Attachment(options)
+        case "ack-v5":
+            try await acknowledgeDirectV5Inbox(options)
         case "send":
             try await sendText(options)
         case "sync":
@@ -154,6 +301,10 @@ private struct CommandRunner {
             ]
         case "status", "relationships", "groups", "group-admissions":
             return ["--state", "--plaintext"]
+        case "relationships-v5":
+            return ["--state"]
+        case "history":
+            return ["--relationship", "--out", "--before", "--state", "--plaintext"]
         case "attachment-download-prepare":
             return ["--relationship", "--descriptor-file", "--relay", "--out", "--state", "--plaintext"]
         case "attachment-download-fetch":
@@ -180,6 +331,47 @@ private struct CommandRunner {
                 "--invitation-file", "--participant-file", "--relay", "--wait-seconds",
                 "--poll-ms", "--state", "--plaintext",
             ]
+        case "pair-v5-relay":
+            return directV5TestOptions.union([
+                "--role", "--relay", "--state", "--auth-file", "--authority-out",
+                "--peer-authority-file", "--enrollment-out", "--digest-out",
+                "--enrollment-file", "--trusted-digest-file", "--lifetime",
+                "--wait-seconds", "--poll-ms",
+            ])
+        case "send-v5":
+            return directV5RouteOptions.union(["--transaction", "--text-file", "--text-stdin"])
+        case "send-v5-attachment":
+            return directV5RouteOptions.union(["--transaction", "--file", "--mime-type", "--ttl-seconds"])
+        case "retry-v5-attachment", "cancel-v5-attachment":
+            return directV5RouteOptions.union(["--transaction"])
+        case "sync-v5":
+            return directV5RouteOptions.union(["--max"])
+        case "maintain-v5":
+            return directV5RouteOptions.union(["--allow-early-renewal"])
+        case "receipt-v5", "replay-v5":
+            return directV5RouteOptions
+        case "recover-v5-initiate", "recover-v5-export-invitation":
+            return directV5RouteOptions.union(["--invitation-out"])
+        case "recover-v5-accept":
+            return directV5RouteOptions.union(["--invitation-file"])
+        case "recover-v5-resume":
+            return directV5RouteOptions.union(["--wait"])
+        case "recover-v5-export":
+            return directV5RouteOptions.union(["--continuation-out", "--previous"])
+        case "recover-v5-import":
+            return directV5RouteOptions.union(["--continuation-file"])
+        case "recover-v5-abandon":
+            return directV5RouteOptions.union(["--abandonment-out", "--invitation-file"])
+        case "recover-v5-export-abandonment":
+            return directV5RouteOptions.union(["--abandonment-out"])
+        case "recover-v5-import-abandonment":
+            return directV5RouteOptions.union(["--abandonment-file"])
+        case "inbox-v5":
+            return directV5RouteOptions.union(["--out"])
+        case "fetch-v5-attachment":
+            return directV5RouteOptions.union(["--counter", "--out"])
+        case "ack-v5":
+            return directV5RouteOptions.union(["--through"])
         case "send":
             return ["--relationship", "--text-file", "--text-stdin", "--state", "--plaintext"]
         case "sync":
@@ -239,7 +431,7 @@ private struct CommandRunner {
         case "discard-rollover":
             return ["--relationship", "--route-id", "--state", "--plaintext"]
         case "burn-persona":
-            return ["--confirm", "--replacement-name", "--state", "--plaintext"]
+            return ["--confirm", "--replacement-name", "--state"]
         case "erase-local-state":
             return ["--confirm", "--state", "--plaintext"]
         case "endpoint":
@@ -295,8 +487,46 @@ private struct CommandRunner {
     }
 
     private func status(_ options: ParsedOptions) async throws {
-        let client = try await headlessClient(options)
-        try writeJSON(PersonaStatusOutput(await client.activePersona()))
+        let state = try await loadState(stateStore(options))
+        try writeJSON(PersonaStatusOutput(state.activePersona))
+    }
+
+    private func exportHistory(_ options: ParsedOptions) async throws {
+        let relationshipID = try relationshipIdentifier(options)
+        let path = try required(options, "--out")
+        try validateSensitiveOutputPath(path, options: options)
+        let state = try await loadState(stateStore(options))
+        guard let relationship = state.activePersona.relationships.first(where: { $0.id == relationshipID }) else {
+            throw CLIError("Relationship is not present in this local state.")
+        }
+        let sentEventIDs = Set(relationship.deliveryStates.lazy.filter {
+            $0.state != .locallyPersisted
+        }.map(\.eventId))
+        let events = relationship.events.filter { event in
+            event.kind == .application && event.content.disposition == .visible
+                && (event.authorEndpointHandle != relationship.localEndpointHandle || sentEventIDs.contains(event.id))
+        }
+            .sorted {
+                if $0.createdAt == $1.createdAt { return $0.id.uuidString < $1.id.uuidString }
+                return $0.createdAt < $1.createdAt
+            }
+        let end: Int
+        if options.value("--before") != nil {
+            let cursor = try uuidOption(options, "--before")
+            guard let index = events.firstIndex(where: { $0.id == cursor }) else {
+                throw CLIError("The history cursor is not present in this relationship.")
+            }
+            end = index
+        } else {
+            end = events.count
+        }
+        let start = max(0, end - 20)
+        let page = LegacyHistoryPage(
+            relationshipID: relationshipID,
+            events: events[start..<end].map { .init($0, localEndpoint: relationship.localEndpointHandle) },
+            nextBefore: start > 0 ? events[start].id : nil
+        )
+        try writeSensitiveJSON(page, to: path)
     }
 
     private func prepareAttachmentDownload(_ options: ParsedOptions) async throws {
@@ -577,6 +807,511 @@ private struct CommandRunner {
         ))
     }
 
+    private func pairDirectV5OverRelay(_ options: ParsedOptions) async throws {
+        guard let role = try DirectV5Bootstrap.Role(rawValue: required(options, "--role")) else {
+            throw CLIError("`--role` must be initiator or responder.")
+        }
+        let waitSeconds = try options.int("--wait-seconds") ?? 600
+        let pollMilliseconds = try options.int("--poll-ms") ?? 500
+        let lifetime = try options.int("--lifetime") ?? Int(DirectV5Invitation.maximumLifetimeSeconds)
+        guard (1...3_600).contains(waitSeconds), (50...5_000).contains(pollMilliseconds),
+              (1...Int(DirectV5Invitation.maximumLifetimeSeconds)).contains(lifetime) else {
+            throw CLIError("Direct v5 wait, poll, or lifetime is outside the supported range.")
+        }
+        let allowLoopback = try options.bool("--allow-insecure-loopback") ?? false
+        let relayEndpoint = try endpoint(options)
+        guard relayEndpoint.useTLS || (allowLoopback && ["127.0.0.1", "::1"].contains(relayEndpoint.host)) else {
+            throw CLIError("Direct v5 pairing requires a TLS relay.")
+        }
+        let relay = RelayClient(endpoint: relayEndpoint, authToken: try authToken(options))
+        let authorityOutput = try required(options, "--authority-out")
+        let peerAuthorityFile = try required(options, "--peer-authority-file")
+        let enrollmentPath: String
+        let digestPath: String
+        switch role {
+        case .initiator:
+            guard options.value("--enrollment-file") == nil, options.value("--trusted-digest-file") == nil else {
+                throw CLIError("Use enrollment and digest outputs for the initiator role.")
+            }
+            enrollmentPath = try required(options, "--enrollment-out")
+            digestPath = try required(options, "--digest-out")
+        case .responder:
+            guard options.value("--enrollment-out") == nil, options.value("--digest-out") == nil,
+                  options.value("--lifetime") == nil else {
+                throw CLIError("Use enrollment and trusted digest inputs for the responder role.")
+            }
+            enrollmentPath = try required(options, "--enrollment-file")
+            digestPath = try required(options, "--trusted-digest-file")
+        }
+        let artifactPaths = [authorityOutput, peerAuthorityFile, enrollmentPath, digestPath]
+        let reservedInputs = [options.value("--auth-file")].compactMap { $0 }
+        for (index, path) in artifactPaths.enumerated() {
+            let otherPaths = artifactPaths.enumerated().filter { $0.offset != index }.map(\.element)
+            try validateSensitiveOutputPath(path, options: options, distinctFrom: otherPaths + reservedInputs)
+        }
+        let store = try stateStore(options)
+        guard try await store.load() != nil else {
+            throw CLIError("No state exists. Run `NoctweaveCLI init` first.")
+        }
+        let authority = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
+        let endpointKey = try MLDSAAlgorithm.mlDsa87.generateKeyPair()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(waitSeconds))
+        let poll = Duration.milliseconds(pollMilliseconds)
+        try writeSensitiveData(authority.publicKeyData, to: authorityOutput)
+        let peerKey = try await waitForDirectV5Artifact(
+            peerAuthorityFile, size: authority.publicKeyData.count,
+            exactSize: true, privateMode: false, label: "Peer authority",
+            deadline: deadline, poll: poll
+        )
+        let initiatorKey = role == .initiator ? authority.publicKeyData : peerKey
+        let responderKey = role == .responder ? authority.publicKeyData : peerKey
+        var enrollment: Data
+        let digest: Data
+        if role == .initiator {
+            let now = try directV5UnixTime()
+            let generated = try DirectV5RelayEnrollment.create(
+                initiatorAuthorityKey: initiatorKey, responderAuthorityKey: responderKey,
+                issuedAt: now, expiresAt: now + UInt64(lifetime)
+            )
+            enrollment = generated.bytes
+            digest = generated.digest
+        } else {
+            digest = try await waitForDirectV5Artifact(
+                digestPath, size: DirectV5RelayEnrollment.digestBytes,
+                exactSize: true, privateMode: false, label: "Trusted enrollment digest",
+                deadline: deadline, poll: poll
+            )
+            enrollment = try await waitForDirectV5Artifact(
+                enrollmentPath, size: DirectV5RelayEnrollment.maximumBytes,
+                exactSize: false, privateMode: true, label: "Private enrollment",
+                deadline: deadline, poll: poll
+            )
+        }
+        defer { enrollment.wipeCLIOutputBuffer() }
+        let verified = try DirectV5RelayEnrollment.authenticate(
+            enrollment, expectedDigest: digest, initiatorAuthorityKey: initiatorKey,
+            responderAuthorityKey: responderKey, now: try directV5UnixTime()
+        )
+        let pairing = try DirectV5RelayPairing(
+            invitation: verified.invitation, expectedDigest: verified.invitationDigest,
+            initiatorAuthorityKey: initiatorKey, responderAuthorityKey: responderKey,
+            carrierSecret: verified.carrierSecret, role: role, authority: authority,
+            endpoint: endpointKey, client: relay, stateStore: store,
+            allowInsecureLoopback: allowLoopback, persistMessageSession: true, provisionDeliveryRoutes: true
+        )
+        if role == .initiator {
+            try writeSensitiveData(enrollment, to: enrollmentPath)
+            try writeSensitiveData(digest, to: digestPath)
+        }
+        enrollment.wipeCLIOutputBuffer()
+        while ContinuousClock.now < deadline {
+            do {
+                switch try await pairing.advance() {
+                case .advanced:
+                    continue
+                case .waiting, .waitingForDeliveryRoutes:
+                    break
+                case .authenticated(let result):
+                    try writeJSON(DirectV5BootstrapStatusOutput(
+                        role: result.role,
+                        profile: result.profile,
+                        generation: result.generation,
+                        relationshipID: result.context.relationshipId.uuidString.lowercased(),
+                        conversationID: result.context.conversationId.uuidString.lowercased(),
+                        transcriptHash: result.transcriptHash,
+                        relay: relayEndpoint
+                    ))
+                    return
+                }
+            } catch DirectV5RelayPairing.Failure.relayRejected(_, retryable: true) {
+                // Keep the same pairing actor and sealed append on transient failure.
+            } catch let error as URLError where [
+                .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet,
+            ].contains(error.code) {
+                // A lost response may have followed a successful append.
+            }
+            try await ContinuousClock().sleep(until: min(deadline, .now.advanced(by: poll)))
+        }
+        throw CLIError("Timed out waiting for Direct v5 bootstrap confirmation.")
+    }
+
+    private func directV5UnixTime() throws -> UInt64 {
+        let now = pairingTimestamp().timeIntervalSince1970
+        guard now >= 0, now < Double(Int64.max) else {
+            throw CLIError("A valid local clock is required for Direct v5 pairing.")
+        }
+        return UInt64(now)
+    }
+
+    private func waitForDirectV5Artifact(
+        _ path: String,
+        size: Int,
+        exactSize: Bool,
+        privateMode: Bool,
+        label: String,
+        deadline: ContinuousClock.Instant,
+        poll: Duration
+    ) async throws -> Data {
+        let location = try openSecureParentDirectory(for: path, label: label)
+        defer { _ = close(location.directoryDescriptor) }
+        while ContinuousClock.now < deadline {
+            let descriptor = location.name.withCString { name in
+                openat(location.directoryDescriptor, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            }
+            if descriptor >= 0 {
+                defer { _ = close(descriptor) }
+                let data = try readBoundedRegularDescriptor(
+                    descriptor, maximumBytes: size, allowEmpty: false,
+                    requirePrivateMode: privateMode, label: label
+                )
+                guard !exactSize || data.count == size else {
+                    throw CLIError("\(label) has the wrong byte length.")
+                }
+                return data
+            }
+            guard errno == ENOENT else {
+                throw CLIError("\(label) file could not be opened as a non-symlink.")
+            }
+            try await ContinuousClock().sleep(until: min(deadline, .now.advanced(by: poll)))
+        }
+        throw CLIError("Timed out waiting for \(label.lowercased()).")
+    }
+
+    private func directV5Delivery(_ options: ParsedOptions) throws -> DirectV5Delivery {
+        try DirectV5Delivery(
+            relationshipID: relationshipIdentifier(options), client: rendezvousRelayClient(options),
+            stateStore: stateStore(options), allowInsecureLoopback: options.bool("--allow-insecure-loopback") ?? false
+        )
+    }
+
+    private func sendDirectV5(_ options: ParsedOptions) async throws {
+        let transactionID = try uuidOption(options, "--transaction")
+        if let messagePath = options.value("--text-file"), let authPath = options.value("--auth-file"),
+           canonicalFileURL(messagePath) == canonicalFileURL(authPath) {
+            throw CLIError("Message input and relay authentication require distinct files.")
+        }
+        let delivery = try directV5Delivery(options)
+        var payload = try readPrivateMessageData(
+            options: options, maximumBytes: DirectV5MessageSession.maximumPlaintextBytes, requirePrivateFile: true
+        )
+        defer { payload.wipeCLIOutputBuffer() }
+        guard String(data: payload, encoding: .utf8) != nil else {
+            throw CLIError("Message input is not valid UTF-8 text.")
+        }
+        let queued = try await delivery.enqueue(payload, transactionID: transactionID)
+        let accepted: DirectV5Delivery.Outbound
+        if queued.isPublished {
+            accepted = queued
+        } else if let published = try await delivery.publishPending(transactionID: transactionID) {
+            accepted = published
+        } else {
+            accepted = try await delivery.enqueue(payload, transactionID: transactionID)
+        }
+        guard accepted.isPublished else {
+            throw CLIError("The queued message has no relay acceptance. Retry with the same transaction UUID and message.")
+        }
+        try writeJSON(DirectV5SendOutput(
+            relationshipID: await delivery.relationshipID, transactionID: accepted.transactionID, counter: accepted.counter
+        ))
+    }
+
+    private func sendDirectV5Attachment(_ options: ParsedOptions) async throws {
+        let transactionID = try uuidOption(options, "--transaction")
+        let path = try required(options, "--file")
+        let mimeType = try required(options, "--mime-type")
+        guard DirectV5Attachment.isCanonicalMIME(mimeType) else {
+            throw CLIError("`--mime-type` must be a lowercase type/subtype without parameters.")
+        }
+        let ttlSeconds = try options.int("--ttl-seconds") ?? DirectV5Attachment.defaultTTLSeconds
+        let minimumTTL = RealtimeRelayLimitsV1.minimumMediaRetentionSeconds
+        let maximumTTL = RealtimeRelayLimitsV1.maximumMediaRetentionSeconds
+        guard (minimumTTL...maximumTTL).contains(ttlSeconds) else {
+            throw CLIError("`--ttl-seconds` must be between \(minimumTTL) and \(maximumTTL) seconds.")
+        }
+        let reserved = try reservedSensitiveFileURLs(options, distinctFrom: [options.value("--auth-file")].compactMap { $0 })
+        guard !reserved.contains(canonicalFileURL(path)) else {
+            throw CLIError("Attachment input must be separate from local state, its sidecars, and relay authentication.")
+        }
+        let delivery = try directV5Delivery(options)
+        var payload = try readBoundedRegularFile(
+            at: path, maximumBytes: DirectV5Attachment.maximumBytes, allowEmpty: false,
+            label: "Attachment input", excludingFiles: reserved
+        )
+        defer { payload.wipeCLIOutputBuffer() }
+        let queued = try await delivery.enqueueAttachment(
+            payload, mimeType: mimeType, ttlSeconds: ttlSeconds, transactionID: transactionID
+        )
+        try await publishDirectV5Attachment(queued, using: delivery)
+    }
+
+    private func retryDirectV5Attachment(_ options: ParsedOptions) async throws {
+        let transactionID = try uuidOption(options, "--transaction")
+        let delivery = try directV5Delivery(options)
+        let queued: DirectV5Delivery.Outbound
+        do {
+            queued = try await delivery.retryAttachmentUpload(transactionID: transactionID)
+        } catch DirectV5Delivery.Failure.staleOperation {
+            throw CLIError("No saved attachment transaction matches that UUID.")
+        }
+        try await publishDirectV5Attachment(queued, using: delivery)
+    }
+
+    private func publishDirectV5Attachment(_ queued: DirectV5Delivery.Outbound, using delivery: DirectV5Delivery) async throws {
+        let accepted: DirectV5Delivery.Outbound
+        if queued.isPublished {
+            accepted = queued
+        } else if let published = try await delivery.publishPending(transactionID: queued.transactionID) {
+            accepted = published
+        } else {
+            accepted = try await delivery.retryAttachmentUpload(transactionID: queued.transactionID)
+        }
+        guard accepted.isPublished else {
+            throw CLIError("The queued attachment has no relay acceptance. Run `retry-v5-attachment` with the same transaction UUID.")
+        }
+        try writeJSON(DirectV5SendOutput(
+            relationshipID: await delivery.relationshipID, transactionID: accepted.transactionID, counter: accepted.counter
+        ))
+    }
+
+    private func cancelDirectV5Attachment(_ options: ParsedOptions) async throws {
+        let transactionID = try uuidOption(options, "--transaction")
+        let delivery = try directV5Delivery(options)
+        do {
+            try await delivery.cancelAttachmentUpload(transactionID: transactionID)
+        } catch DirectV5Delivery.Failure.staleOperation {
+            throw CLIError("No unfinished attachment upload matches that transaction UUID.")
+        }
+        try writeJSON(DirectV5AttachmentCancellationOutput(
+            relationshipID: await delivery.relationshipID, transactionID: transactionID
+        ))
+    }
+
+    private func syncDirectV5(_ options: ParsedOptions) async throws {
+        let maximum = try options.int("--max") ?? Int(DirectV5Delivery.maximumSyncPackets)
+        guard (1...Int(DirectV5Delivery.maximumSyncPackets)).contains(maximum) else {
+            throw CLIError("Direct v5 sync maximum must be between 1 and \(DirectV5Delivery.maximumSyncPackets).")
+        }
+        let delivery = try directV5Delivery(options)
+        let messages = try await delivery.sync(maximumPackets: UInt16(maximum))
+        try writeJSON(DirectV5SyncOutput(
+            relationshipID: await delivery.relationshipID, receivedCounters: messages.map(\.counter)
+        ))
+    }
+
+    private func maintainDirectV5(_ options: ParsedOptions) async throws {
+        let early = try options.bool("--allow-early-renewal") ?? false
+        let delivery = try directV5Delivery(options)
+        let status: String
+        switch try await delivery.maintainReceiveRoute(allowEarlyRenewal: early) {
+        case .notDue: status = "not-due"
+        case .waitingForPeerRoute: status = "waiting-for-peer-route"
+        case .announced: status = "announced"
+        }
+        try writeJSON(DirectV5StatusOutput(relationshipID: await delivery.relationshipID, status: status))
+    }
+
+    private func publishDirectV5Receipt(_ options: ParsedOptions) async throws {
+        let delivery = try directV5Delivery(options)
+        let published = try await delivery.publishPendingReceipt()
+        try writeJSON(DirectV5StatusOutput(
+            relationshipID: await delivery.relationshipID, status: published ? "published" : "not-pending"
+        ))
+    }
+
+    private func directV5Recovery(_ options: ParsedOptions) throws -> DirectV5RouteRecoveryExchange {
+        try DirectV5RouteRecoveryExchange(
+            relationshipID: relationshipIdentifier(options), client: rendezvousRelayClient(options),
+            stateStore: stateStore(options), allowInsecureLoopback: options.bool("--allow-insecure-loopback") ?? false
+        )
+    }
+
+    private func writeDirectV5RecoveryInvitation(_ options: ParsedOptions, create: Bool) async throws {
+        let path = try required(options, "--invitation-out")
+        try validateSensitiveOutputPath(path, options: options, distinctFrom: [options.value("--auth-file")].compactMap { $0 })
+        let exchange = try directV5Recovery(options)
+        var wire: Data
+        if create {
+            wire = try await exchange.makeInvitation()
+        } else {
+            wire = try await exchange.exportReservedInvitation()
+        }
+        defer { wire.wipeCLIOutputBuffer() }
+        guard (1...Self.maximumDirectV5RecoveryInvitationBytes).contains(wire.count) else {
+            throw CLIError("Direct v5 recovery invitation is outside the size limit.")
+        }
+        try writeSensitiveData(wire, to: path)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await exchange.relationshipID, status: "invitation-ready"))
+    }
+
+    private func acceptDirectV5Recovery(_ options: ParsedOptions) async throws {
+        let path = try required(options, "--invitation-file")
+        let exchange = try directV5Recovery(options)
+        var wire = try readBoundedRegularFile(
+            at: path, maximumBytes: Self.maximumDirectV5RecoveryInvitationBytes, allowEmpty: false,
+            label: "Direct v5 recovery invitation", requirePrivateMode: true
+        )
+        defer { wire.wipeCLIOutputBuffer() }
+        try await exchange.acceptInvitation(wire)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await exchange.relationshipID, status: "invitation-accepted"))
+    }
+
+    private func resumeDirectV5Recovery(_ options: ParsedOptions) async throws {
+        let wait = try options.int("--wait") ?? 30
+        guard (1...300).contains(wait) else {
+            throw CLIError("Direct v5 recovery `--wait` must be between 1 and 300 seconds.")
+        }
+        let exchange = try directV5Recovery(options)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(wait))
+        let progress = try await withThrowingTaskGroup(of: DirectV5RouteRecoveryExchange.Progress?.self) { tasks in
+            tasks.addTask {
+                while true {
+                    try Task.checkCancellation()
+                    do {
+                        let progress = try await exchange.advance()
+                        switch progress {
+                        case .advanced: continue
+                        case .installed, .waitingForContinuation, .abandonmentRequired, .replacementRequired: return progress
+                        case .waitingForPeer: break
+                        }
+                    } catch DirectV5RouteRecoveryExchange.Failure.relayRejected(_, retryable: true) {
+                        // A staged request is reused if the relay already handled it.
+                    } catch let error as URLError where [
+                        .timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet,
+                    ].contains(error.code) {
+                        // The same reservation survives a transient transport error.
+                    }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            tasks.addTask {
+                try await ContinuousClock().sleep(until: deadline)
+                return nil
+            }
+            defer { tasks.cancelAll() }
+            return try await tasks.next() ?? nil
+        }
+        guard let progress else {
+            throw CLIError("Timed out waiting for Direct v5 route recovery. Retry `recover-v5-resume` with the same relationship and relay before the invitation expires.")
+        }
+        try writeDirectV5RecoveryProgress(progress, relationshipID: await exchange.relationshipID)
+    }
+
+    private func exportDirectV5RecoveryContinuation(_ options: ParsedOptions) async throws {
+        let path = try required(options, "--continuation-out")
+        try validateSensitiveOutputPath(path, options: options, distinctFrom: [options.value("--auth-file")].compactMap { $0 })
+        let exchange = try directV5Recovery(options)
+        var wire = try await exchange.exportContinuation(previousAttempt: options.bool("--previous") ?? false)
+        defer { wire.wipeCLIOutputBuffer() }
+        guard wire.count <= DirectV5RouteRecoveryExchange.maximumContinuationBytes else {
+            throw CLIError("Direct v5 recovery continuation exceeds the size limit.")
+        }
+        try writeSensitiveData(wire, to: path)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await exchange.relationshipID, status: "continuation-ready"))
+    }
+
+    private func importDirectV5RecoveryContinuation(_ options: ParsedOptions) async throws {
+        let path = try required(options, "--continuation-file")
+        let exchange = try directV5Recovery(options)
+        var wire = try readBoundedRegularFile(
+            at: path, maximumBytes: DirectV5RouteRecoveryExchange.maximumContinuationBytes, allowEmpty: false,
+            label: "Direct v5 recovery continuation", requirePrivateMode: true
+        )
+        defer { wire.wipeCLIOutputBuffer() }
+        let progress = try await exchange.acceptContinuation(wire)
+        try writeDirectV5RecoveryProgress(progress, relationshipID: await exchange.relationshipID)
+    }
+
+    private func writeDirectV5RecoveryAbandonment(_ options: ParsedOptions, create: Bool) async throws {
+        let path = try required(options, "--abandonment-out")
+        let invitationPath = options.value("--invitation-file")
+        try validateSensitiveOutputPath(path, options: options, distinctFrom: [options.value("--auth-file"), invitationPath].compactMap { $0 })
+        let exchange = try directV5Recovery(options)
+        var wire: Data
+        if create {
+            var invitation = try invitationPath.map {
+                try readBoundedRegularFile(
+                    at: $0, maximumBytes: Self.maximumDirectV5RecoveryInvitationBytes, allowEmpty: false,
+                    label: "Direct v5 recovery invitation", requirePrivateMode: true
+                )
+            }
+            defer { invitation?.wipeCLIOutputBuffer() }
+            wire = try await exchange.abandonExpiredAttempt(invitationWire: invitation)
+        } else {
+            wire = try await exchange.exportAbandonment()
+        }
+        defer { wire.wipeCLIOutputBuffer() }
+        guard (1...DirectV5RouteRecoveryExchange.maximumAbandonmentBytes).contains(wire.count) else {
+            throw CLIError("Direct v5 abandonment proof is outside the size limit.")
+        }
+        try writeSensitiveData(wire, to: path)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await exchange.relationshipID, status: "abandonment-ready"))
+    }
+
+    private func importDirectV5RecoveryAbandonment(_ options: ParsedOptions) async throws {
+        let path = try required(options, "--abandonment-file")
+        let exchange = try directV5Recovery(options)
+        var wire = try readBoundedRegularFile(
+            at: path, maximumBytes: DirectV5RouteRecoveryExchange.maximumAbandonmentBytes, allowEmpty: false,
+            label: "Direct v5 abandonment proof", requirePrivateMode: true
+        )
+        defer { wire.wipeCLIOutputBuffer() }
+        try await exchange.acceptAbandonment(wire)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await exchange.relationshipID, status: "abandonment-accepted"))
+    }
+
+    private func writeDirectV5RecoveryProgress(_ progress: DirectV5RouteRecoveryExchange.Progress, relationshipID: UUID) throws {
+        let status: String
+        switch progress {
+        case .advanced: status = "advanced"
+        case .waitingForPeer: status = "waiting-for-peer"
+        case .waitingForContinuation: status = "waiting-for-continuation"
+        case .abandonmentRequired: status = "abandonment-required"
+        case .replacementRequired: status = "replacement-required"
+        case .installed: status = "installed"
+        }
+        try writeJSON(DirectV5StatusOutput(relationshipID: relationshipID, status: status))
+    }
+
+    private func replayDirectV5Messages(_ options: ParsedOptions) async throws {
+        let delivery = try directV5Delivery(options)
+        try await delivery.replayRecoveredMessages()
+        try writeJSON(DirectV5StatusOutput(relationshipID: await delivery.relationshipID, status: "replay-complete"))
+    }
+
+    private func exportDirectV5Inbox(_ options: ParsedOptions) async throws {
+        let path = try required(options, "--out")
+        try validateSensitiveOutputPath(path, options: options, distinctFrom: [options.value("--auth-file")].compactMap { $0 })
+        let delivery = try directV5Delivery(options)
+        let messages = try await delivery.inbox()
+        try writeSensitiveJSON(DirectV5InboxOutput(
+            relationshipID: await delivery.relationshipID, messages: messages.map(DirectV5InboxOutput.Message.init)
+        ), to: path)
+    }
+
+    private func fetchDirectV5Attachment(_ options: ParsedOptions) async throws {
+        guard let counter = UInt64(try required(options, "--counter")), counter > 0 else {
+            throw CLIError("`--counter` must be a positive message counter.")
+        }
+        let path = try required(options, "--out")
+        try validateSensitiveOutputPath(path, options: options, distinctFrom: [options.value("--auth-file")].compactMap { $0 })
+        let delivery = try directV5Delivery(options)
+        var bytes = try await delivery.fetchAttachment(at: counter)
+        defer { bytes.wipeCLIOutputBuffer() }
+        try writeSensitiveData(bytes, to: path)
+        try writeJSON(DirectV5StatusOutput(relationshipID: await delivery.relationshipID, status: "attachment-saved"))
+    }
+
+    private func acknowledgeDirectV5Inbox(_ options: ParsedOptions) async throws {
+        guard let counter = UInt64(try required(options, "--through")), counter > 0 else {
+            throw CLIError("`--through` must be a positive message counter.")
+        }
+        let delivery = try directV5Delivery(options)
+        try await delivery.acknowledgeReceived(through: counter)
+        try writeJSON(DirectV5AcknowledgmentOutput(
+            relationshipID: await delivery.relationshipID, acknowledgedThrough: counter
+        ))
+    }
+
     private func sendText(_ options: ParsedOptions) async throws {
         let relationshipID = try relationshipIdentifier(options)
         let text = try readPrivateMessageText(options: options)
@@ -619,7 +1354,7 @@ private struct CommandRunner {
 
     private func listGroups(_ options: ParsedOptions) async throws {
         try options.requireOnly(["--state", "--plaintext"])
-        let persona = await (try headlessClient(options)).activePersona()
+        let persona = try await loadState(stateStore(options)).activePersona
         try writeJSON(persona.groupRuntimes
             .sorted { $0.groupId.uuidString < $1.groupId.uuidString }
             .map(GroupStatusOutput.init))
@@ -628,7 +1363,7 @@ private struct CommandRunner {
     private func groupStatus(_ options: ParsedOptions) async throws {
         try options.requireOnly(["--group", "--state", "--plaintext"])
         let groupID = try uuidOption(options, "--group")
-        let persona = await (try headlessClient(options)).activePersona()
+        let persona = try await loadState(stateStore(options)).activePersona
         guard let group = persona.groupRuntimes.first(where: { $0.groupId == groupID }) else {
             throw CLIError("Group is not present in this local state.")
         }
@@ -638,7 +1373,7 @@ private struct CommandRunner {
     private func groupEvents(_ options: ParsedOptions) async throws {
         try options.requireOnly(["--group", "--state", "--plaintext"])
         let groupID = try uuidOption(options, "--group")
-        let persona = await (try headlessClient(options)).activePersona()
+        let persona = try await loadState(stateStore(options)).activePersona
         guard let group = persona.groupRuntimes.first(where: { $0.groupId == groupID }) else {
             throw CLIError("Group is not present in this local state.")
         }
@@ -1486,7 +2221,18 @@ private struct CommandRunner {
             throw CLIError("Persona burn requires `--confirm BURN`.")
         }
         let replacementName = try required(options, "--replacement-name")
-        let replacement = try await headlessClient(options).burnActivePersona(
+        let store = try stateStore(options)
+        try await store.preserveDirectV5LegacyIdentifiers()
+        let captured = try await loadState(store)
+        let retiredIDs = captured.directV5BootstrapJournal.legacyIdentifiers
+        guard captured.activePersona.relationships.allSatisfy({ relationship in
+            retiredIDs.contains(relationship.id)
+                && (UUID(uuidString: relationship.conversationID).map(retiredIDs.contains) ?? true)
+        }) else {
+            throw CLIError("Legacy identifiers changed while preparing the persona burn. Retry with the current local state.")
+        }
+        let client = try HeadlessMessagingClient(stateStore: store, initialState: captured)
+        let replacement = try await client.burnActivePersona(
             replacementDisplayName: replacementName
         )
         try writeJSON(PersonaStatusOutput(replacement))
@@ -1514,10 +2260,15 @@ private struct CommandRunner {
 
     private func headlessClient(_ options: ParsedOptions) async throws -> HeadlessMessagingClient {
         let store = try stateStore(options)
+        let state = try await loadState(store)
+        return try HeadlessMessagingClient(stateStore: store, initialState: state)
+    }
+
+    private func loadState(_ store: ClientStateStore) async throws -> ClientState {
         guard let state = try await store.load() else {
             throw CLIError("No state exists. Run `NoctweaveCLI init` first.")
         }
-        return try HeadlessMessagingClient(stateStore: store, initialState: state)
+        return state
     }
 
     private func stateStore(_ options: ParsedOptions) throws -> ClientStateStore {
@@ -1555,17 +2306,21 @@ private struct CommandRunner {
         distinctFrom otherPaths: [String] = []
     ) throws {
         let output = canonicalFileURL(path)
-        let state = try stateFileURL(options)
-        let reserved = [
-            state,
-            state.appendingPathExtension("pending"),
-            state.appendingPathExtension("lock"),
-        ] + otherPaths.map(canonicalFileURL)
+        let reserved = try reservedSensitiveFileURLs(options, distinctFrom: otherPaths)
         guard !reserved.contains(output) else {
             throw CLIError(
                 "A sensitive output path must not replace local state, a state sidecar, or an input artifact."
             )
         }
+    }
+
+    private func reservedSensitiveFileURLs(_ options: ParsedOptions, distinctFrom otherPaths: [String]) throws -> [URL] {
+        let state = try stateFileURL(options)
+        return [
+            state,
+            state.appendingPathExtension("pending"),
+            state.appendingPathExtension("lock"),
+        ] + otherPaths.map(canonicalFileURL)
     }
 
     private func canonicalFileURL(_ path: String) -> URL {
@@ -1811,30 +2566,32 @@ private struct CommandRunner {
     }
 
     private func readPrivateMessageText(options: ParsedOptions) throws -> String {
-        let path = options.value("--text-file")
-        let usesStandardInput = try options.bool("--text-stdin")
-        guard (path != nil) != (usesStandardInput == true), usesStandardInput != false else {
-            throw CLIError("Supply exactly one of `--text-file` or `--text-stdin true`.")
-        }
-        var data: Data
-        if let path {
-            data = try readBoundedRegularFile(
-                at: path,
-                maximumBytes: Self.maximumSensitiveInputBytes,
-                allowEmpty: false,
-                label: "Message input"
-            )
-        } else {
-            data = try readBoundedStandardInput(
-                maximumBytes: Self.maximumSensitiveInputBytes,
-                label: "Message input"
-            )
-        }
+        var data = try readPrivateMessageData(options: options)
         defer { data.wipeCLIOutputBuffer() }
         guard let value = String(data: data, encoding: .utf8), !value.isEmpty else {
             throw CLIError("Message input is not valid non-empty UTF-8 text.")
         }
         return value
+    }
+
+    private func readPrivateMessageData(
+        options: ParsedOptions, maximumBytes: Int = Self.maximumSensitiveInputBytes, requirePrivateFile: Bool = false
+    ) throws -> Data {
+        let path = options.value("--text-file")
+        let usesStandardInput = try options.bool("--text-stdin")
+        guard (path != nil) != (usesStandardInput == true), usesStandardInput != false else {
+            throw CLIError("Supply exactly one of `--text-file` or `--text-stdin true`.")
+        }
+        if let path {
+            return try readBoundedRegularFile(
+                at: path,
+                maximumBytes: maximumBytes,
+                allowEmpty: false,
+                label: "Message input",
+                requirePrivateMode: requirePrivateFile
+            )
+        }
+        return try readBoundedStandardInput(maximumBytes: maximumBytes, label: "Message input")
     }
 
     /// A bounded pipe input lets the caller avoid a plaintext message file.
@@ -1874,7 +2631,9 @@ private struct CommandRunner {
         at path: String,
         maximumBytes: Int,
         allowEmpty: Bool,
-        label: String
+        label: String,
+        requirePrivateMode: Bool = false,
+        excludingFiles: [URL] = []
     ) throws -> Data {
         let location = try openSecureParentDirectory(for: path, label: label)
         defer { _ = close(location.directoryDescriptor) }
@@ -1893,8 +2652,9 @@ private struct CommandRunner {
             descriptor,
             maximumBytes: maximumBytes,
             allowEmpty: allowEmpty,
-            requirePrivateMode: false,
-            label: label
+            requirePrivateMode: requirePrivateMode,
+            label: label,
+            excludingFiles: excludingFiles
         )
     }
 
@@ -1903,7 +2663,8 @@ private struct CommandRunner {
         maximumBytes: Int,
         allowEmpty: Bool,
         requirePrivateMode: Bool,
-        label: String
+        label: String,
+        excludingFiles: [URL] = []
     ) throws -> Data {
         var before = stat()
         guard fstat(descriptor, &before) == 0,
@@ -1917,6 +2678,13 @@ private struct CommandRunner {
                   (before.st_mode & mode_t(0o777)) == mode_t(0o600) else {
                 throw CLIError("\(label) must be owned by this user with mode 0600.")
             }
+        }
+        guard !excludingFiles.contains(where: { file in
+            var reserved = stat()
+            return file.path.withCString { stat($0, &reserved) } == 0
+                && before.st_dev == reserved.st_dev && before.st_ino == reserved.st_ino
+        }) else {
+            throw CLIError("\(label) must be separate from local state, its sidecars, and relay authentication.")
         }
 
         var data = Data()
@@ -2188,69 +2956,87 @@ private struct CommandRunner {
 
           init --display-name <local-label> --accept-privacy-policy true --accept-terms-of-use true [--relay <url|host:port>] [--relay-name <local-label>] [--state path] [--plaintext true]
           status [--state path] [--plaintext true]
-          attachment-download-prepare --relationship <uuid> --descriptor-file <private-file> --relay <url|host:port> --out <private-file>
-          attachment-download-fetch --relationship <uuid> --download <uuid> --out <private-file>
           relationships [--state path] [--plaintext true]
+          relationships-v5 [--state path]
+          history --relationship <uuid> --out <private-file> [--before <event-uuid>] [--state path]
           groups [--state path] [--plaintext true]
-          group-status --group <uuid>
-          prepare-participant --relay <https|wss|tls URL> --out <private-file> [--relationship-pseudonym label]
-          pairing-invitation --offer-out <private-file> --invitation-out <share-file> [--lifetime seconds]
-          pair-offer --offer-file <private-file> --participant-file <private-file> --relay <URL> [--wait-seconds n] [--poll-ms n]
-          pair-accept --invitation-file <share-file> --participant-file <private-file> --relay <URL> [--wait-seconds n] [--poll-ms n]
-          send --relationship <uuid> (--text-file <private-file> | --text-stdin true)
-          sync --relationship <uuid> [--max packets]
-          maintain (--all true | --relationship <uuid>)
-          group-create --group <stable-retry-uuid> --relay <url|host:port>
-          group-send --group <uuid> (--text-file <private-file> | --text-stdin true)
-          group-sync --group <uuid> [--max packets-per-route] [--pages 1...64]
-          group-maintain (--all true | --group <uuid>)
-          group-resume --group <uuid> --operation <uuid>
-          group-invite-request --group <uuid> --out <private-file> [--lifetime seconds]
-          group-admission-prepare --invitation-file <private-file> --relay <url|host:port> --response-out <private-file>
-          group-admission-resume --admission <uuid> --invitation-file <private-file> --response-out <private-file>
-          group-admissions
-          group-add-member --group <uuid> --invitation-file <private-file> --response-file <private-file> --join-out <private-file> [--role member|admin]
-          group-join-accept --admission <uuid> --join-file <private-file>
-          group-delete --group <uuid> --confirm DELETE-GROUP:<uuid>:<state-hash> [--reason-file <private-file>]
-          relationship-policy --relationship <uuid> [--consent pendingRequest|accepted|blocked] [--mute-until <RFC3339|none>] [--delivery-receipts bool] [--read-receipts bool]
-          continuity-policy --relationship <uuid> --mode disabled|sendOnly|receiveOnly|bidirectional
-          continuity-offer --relationship <uuid> --invitation-file <share-file>
-          continuity-invitation --relationship <uuid> --event <uuid> --out <share-file>
-          safety-number --relationship <uuid>
-          block --relationship <uuid>
-          mark-read --relationship <uuid> --event <uuid>
-          retry-deliveries --relationship <uuid>
-          discard-delivery --relationship <uuid> --intent <uuid>
-          resume-rollovers --relationship <uuid>
-          finalize-routes --relationship <uuid>
-          discard-rollover --relationship <uuid> --route-id <base64>
-          burn-persona --confirm BURN --replacement-name <local-label>
-          erase-local-state --confirm ERASE:<canonical-state-path-hash>
+          group-status --group <uuid> [--state path]
+          group-events --group <uuid> [--state path]
+          group-admissions [--state path]
+          pair-v5-relay --role initiator --relay <TLS URL> --authority-out <file> --peer-authority-file <file>
+                        --enrollment-out <private-file> --digest-out <file> [--state path] [--lifetime seconds]
+          pair-v5-relay --role responder --relay <TLS URL> --authority-out <file> --peer-authority-file <file>
+                        --enrollment-file <private-file> --trusted-digest-file <file> [--state path]
+          send-v5 --relationship <uuid> --relay <TLS URL> --transaction <retry-uuid>
+                  (--text-file <private-file> | --text-stdin true) [--state path] [--auth-file path]
+          send-v5-attachment --relationship <uuid> --relay <TLS URL> --transaction <retry-uuid>
+                             --file <path> --mime-type <type/subtype> [--ttl-seconds 60...604800] [--state path] [--auth-file path]
+          retry-v5-attachment --relationship <uuid> --relay <TLS URL> --transaction <retry-uuid> [--state path] [--auth-file path]
+          cancel-v5-attachment --relationship <uuid> --relay <TLS URL> --transaction <retry-uuid> [--state path] [--auth-file path]
+          sync-v5 --relationship <uuid> --relay <TLS URL> [--max 1...32] [--state path] [--auth-file path]
+          receipt-v5 --relationship <uuid> --relay <TLS URL> [--state path] [--auth-file path]
+          maintain-v5 --relationship <uuid> --relay <TLS URL> [--allow-early-renewal true] [--state path] [--auth-file path]
+          recover-v5-initiate --relationship <uuid> --relay <HTTPS URL> --invitation-out <private-file> [--state path] [--auth-file path]
+          recover-v5-export-invitation --relationship <uuid> --relay <HTTPS URL> --invitation-out <private-file> [--state path] [--auth-file path]
+          recover-v5-accept --relationship <uuid> --relay <HTTPS URL> --invitation-file <private-file> [--state path] [--auth-file path]
+          recover-v5-resume --relationship <uuid> --relay <HTTPS URL> [--wait 1...300] [--state path] [--auth-file path]
+          recover-v5-export --relationship <uuid> --relay <HTTPS URL> --continuation-out <new-private-file> [--previous true] [--state path] [--auth-file path]
+          recover-v5-import --relationship <uuid> --relay <HTTPS URL> --continuation-file <private-file> [--state path] [--auth-file path]
+          recover-v5-abandon --relationship <uuid> --relay <HTTPS URL> --abandonment-out <private-file>
+                             [--invitation-file <private-file>] [--state path] [--auth-file path]
+          recover-v5-export-abandonment --relationship <uuid> --relay <HTTPS URL> --abandonment-out <private-file> [--state path] [--auth-file path]
+          recover-v5-import-abandonment --relationship <uuid> --relay <HTTPS URL> --abandonment-file <private-file> [--state path] [--auth-file path]
+          replay-v5 --relationship <uuid> --relay <HTTPS URL> [--state path] [--auth-file path]
+          inbox-v5 --relationship <uuid> --relay <TLS URL> --out <private-file> [--state path]
+          fetch-v5-attachment --relationship <uuid> --relay <TLS URL> --counter <n> --out <new-private-file> [--state path] [--auth-file path]
+          ack-v5 --relationship <uuid> --relay <TLS URL> --through <counter> [--state path]
+          burn-persona --confirm BURN --replacement-name <local-label> [--state path]
+          erase-local-state --confirm ERASE:<canonical-state-path-hash> [--state path]
           endpoint --relay <url|host:port>
           health --relay <url|host:port> [--auth-file path] [--timeout seconds]
           info --relay <url|host:port> [--auth-file path] [--timeout seconds]
-          raw --relay <url|host:port> --request '<json|@path>'
 
-        Personas are local containers. Pairing creates independent, unlinkable
-        relationship identities and opaque relay routes. Group commands mint
-        separate group-only credentials and never promote a persona or pairwise
-        key into group authority. Personas never become
-        network identifiers. `pair-offer` and `pair-accept` are live commands;
-        if either process is interrupted, let the opaque rendezvous expire and
-        create a fresh invitation instead of exporting live session keys. Files
-        containing private or bearer material are bounded, atomically installed
+        Direct v5 is required for live messaging and pairing. Pairing creates
+        independent relationship identities and opaque relay routes. Personas
+        are local containers. `relationships` lists retired Direct v4 relationships
+        and `history` exports their confirmed local history. Use `pair-v5-relay`
+        to establish a new relationship with a former peer and `relationships-v5`
+        to find installed v5 relationship IDs and relays. Group commands read
+        experimental group records locally.
+
+        Files containing private or bearer material are bounded, atomically installed
         without clobbering unrelated files, durably directory-synchronized with
         mode 0600, and never emitted directly to standard output. An identical
-        existing artifact is accepted only as an idempotent retry. Group
-        invitation, admission-response, and join-package files must travel only
-        over an independently authenticated and encrypted channel; they do not
-        establish persona, account, device, or cross-group authority. Message
-        plaintext is read from a file so it does not appear in process arguments.
-        `--plaintext true` is an insecure test-only state-store mode. `burn-persona`
-        keeps the local database while replacing one local persona. Destructive
-        group/local-state commands print their exact target-bound confirmation
-        token when the supplied value is absent or stale. `erase-local-state`
-        intentionally erases the entire local database.
+        existing artifact is accepted only as an idempotent retry. Message
+        plaintext is read from a file or standard input. After `sync-v5`, use
+        `receipt-v5` to publish a receipt for committed messages. Export the inbox
+        to a private file and use `ack-v5` to clear saved counters locally.
+        Keep the transaction UUID and message bytes identical when retrying a send.
+        Either endpoint can create a recovery invitation after both Direct v5 route
+        leases expire. When `sync-v5` detects lost relay retention on a live route,
+        the endpoint that detected it can create the invitation. Share the invitation
+        over a confidential, authenticated channel. Both endpoints run
+        `recover-v5-resume` with the same relay and
+        their saved state. The default wait is 30 seconds. If the wait ends while
+        the invitation is live, resume the same exchange. When resume reports
+        `waiting-for-continuation`, use `recover-v5-export` with a new private path
+        and exchange the sealed files confidentially. Use `recover-v5-import`
+        to verify the peer's file with the same relationship, relay, and state. If
+        import reports `advanced`, export the updated evidence using a new path.
+        For `abandonment-required`, use `recover-v5-abandon` on an endpoint
+        whose own grant was never staged. If it never reserved the invitation,
+        supply the peer's expired private invitation file with `--invitation-file`.
+        The original author can retrieve it with `recover-v5-export-invitation`.
+        Share the signed proof confidentially.
+        The peer runs `recover-v5-import-abandonment` against the same relationship
+        and relay. Then create a fresh route recovery invitation. If the proof file
+        was lost or could not be written, use `recover-v5-export-abandonment`.
+        After installation,
+        both endpoints can run `replay-v5` to submit saved ciphertext in counter order.
+        `--plaintext true` is an insecure test-only state-store mode.
+        `burn-persona` replaces the active local persona after anchoring retired IDs.
+        `erase-local-state` erases the entire local database and prints its
+        target-bound confirmation token if the supplied value is absent or stale.
         """)
     }
 }
@@ -3162,6 +3948,98 @@ private struct EventStatusOutput: Codable {
         contentType = event.content.type
         createdAt = event.createdAt
     }
+}
+
+private struct DirectV5BootstrapStatusOutput: Encodable {
+    let status = "routes-active"
+    let role: DirectV5Bootstrap.Role
+    let profile: String
+    let generation: Int
+    let relationshipID: String
+    let conversationID: String
+    let transcriptHash: Data
+    let relay: RelayEndpoint
+}
+
+private struct DirectV5SendOutput: Encodable {
+    let relationshipID: UUID
+    let transactionID: UUID
+    let counter: UInt64
+    let status = "published"
+}
+
+private struct DirectV5AttachmentCancellationOutput: Encodable {
+    let relationshipID: UUID
+    let transactionID: UUID
+    let status = "attachment-upload-canceled"
+}
+
+private struct DirectV5SyncOutput: Encodable {
+    let relationshipID: UUID
+    let receivedCounters: [UInt64]
+}
+
+private struct DirectV5StatusOutput: Encodable {
+    let relationshipID: UUID
+    let status: String
+}
+
+private struct DirectV5InboxOutput: Encodable {
+    struct Message: Encodable {
+        let counter: UInt64
+        let text: String?
+        let bytes: Data?
+        let attachment: DirectV5Attachment.Metadata?
+
+        init(_ message: DirectV5Delivery.ReceivedMessage) {
+            counter = message.counter
+            attachment = message.attachment
+            if attachment != nil {
+                text = nil
+                bytes = nil
+            } else if let decoded = String(data: message.plaintext, encoding: .utf8), Data(decoded.utf8) == message.plaintext {
+                text = decoded
+                bytes = nil
+            } else {
+                text = nil
+                bytes = message.plaintext
+            }
+        }
+    }
+
+    let relationshipID: UUID
+    let messages: [Message]
+}
+
+private struct DirectV5AcknowledgmentOutput: Encodable {
+    let relationshipID: UUID
+    let acknowledgedThrough: UInt64
+}
+
+private struct LegacyHistoryPage: Encodable {
+    struct Event: Encodable {
+        let id: UUID
+        let createdAt: Date
+        let isLocal: Bool
+        let contentType: ContentTypeId
+        let text: String?
+
+        init(_ event: ConversationEvent, localEndpoint: RelationshipEndpointHandle) {
+            id = event.id
+            createdAt = event.createdAt
+            isLocal = event.authorEndpointHandle == localEndpoint
+            contentType = event.content.type
+            if contentType == .text {
+                text = String(data: event.content.payload, encoding: .utf8)
+            } else {
+                text = event.content.fallbackText
+            }
+        }
+    }
+
+    let relationshipID: UUID
+    let events: [Event]
+    let nextBefore: UUID?
 }
 
 private struct ParsedOptions {

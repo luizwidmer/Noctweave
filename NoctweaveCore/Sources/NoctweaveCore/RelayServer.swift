@@ -16,7 +16,7 @@ public final class RelayServer {
     /// Optional host-owned persistence hook for the public, signed Noctweb
     /// suffix ledger. The records contain no private key material.
     public var onNoctwebNamespaceStateSnapshot:
-        (@Sendable ([NoctwebNamespaceRecordV1]) async -> Void)?
+        (@Sendable ([NoctwebNamespaceRecordV2]) async -> Void)?
 
     private let workRegistry = RelayServerWorkRegistry()
     private let store: RelayStore
@@ -24,7 +24,7 @@ public final class RelayServer {
     private let noctwebHostStore: RelayNoctwebHostStore?
     private let noctwebDataStore: RelayNoctwebDataStore?
     private let noctwebNamespaceRuntime =
-        NoctwebNamespaceRuntimeV1()
+        NoctwebNamespaceRuntimeV2()
     private var listener: NWListener?
     private var localEndpoint: RelayEndpoint?
     private var coordinatorHeartbeatTask: Task<Void, Never>?
@@ -33,11 +33,11 @@ public final class RelayServer {
     private let coordinatorDirectoryPublicKey: Data?
     private let coordinatorDirectoryCacheLock = NSLock()
     private var coordinatorDirectoryCache: [FederationNodeRecord] = []
-    private let relayIdentityKeyMaterial: RelayIdentityKeyMaterialV1?
+    private let relayIdentityKeyMaterial: RelayIdentityKeyMaterialV2?
     private let coturnCredentialIssuer: CoturnCredentialIssuerV1?
     private let relayIdentitySequenceLock = NSLock()
     private var relayIdentityClaimSequence = 0
-    private var cachedRelayIdentity: SignedRelayIdentityClaimV1?
+    private var cachedRelayIdentity: SignedRelayIdentityClaimV2?
     private let requestRateLimiter = RelayRequestRateLimiter()
     private let namespaceAdmissionLock = NSLock()
     private var namespaceAdmissionsInFlight = 0
@@ -52,7 +52,7 @@ public final class RelayServer {
         store: RelayStore,
         opaqueRouteStore: OpaqueRouteRelayStoreV2 = OpaqueRouteRelayStoreV2(),
         configuration: RelayConfiguration = RelayConfiguration(),
-        relayIdentity: RelayIdentityKeyMaterialV1? = nil,
+        relayIdentity: RelayIdentityKeyMaterialV2? = nil,
         noctwebHostStore: RelayNoctwebHostStore? = nil,
         noctwebDataStore: RelayNoctwebDataStore? = nil,
         coturnCredentialIssuer: CoturnCredentialIssuerV1? = nil
@@ -64,7 +64,7 @@ public final class RelayServer {
         self.coturnCredentialIssuer = coturnCredentialIssuer
         self.configurationGate = NoctwebNamespacePolicyGate(configuration)
         self.relayIdentityKeyMaterial = relayIdentity
-            ?? (try? RelayIdentityKeyMaterialV1.generate())
+            ?? (try? RelayIdentityKeyMaterialV2.generate())
         let coordinatorKeyMaterial: (privateKey: Data, publicKey: Data)?
         if configuration.kind == .coordinator {
             do {
@@ -104,13 +104,13 @@ public final class RelayServer {
     }
 
     public func noctwebNamespaceRecords() async
-        -> [NoctwebNamespaceRecordV1]
+        -> [NoctwebNamespaceRecordV2]
     {
         await noctwebNamespaceRuntime.records()
     }
 
     public func restoreNoctwebNamespaceRecords(
-        _ records: [NoctwebNamespaceRecordV1]
+        _ records: [NoctwebNamespaceRecordV2]
     ) async throws {
         try await noctwebNamespaceRuntime.restore(records)
     }
@@ -212,8 +212,8 @@ public final class RelayServer {
             // state loss; duplicate claims are idempotent and are not
             // re-propagated by a peer that already retained the record.
             await propagateNoctwebNamespaceMutation(
-                .claimNoctwebNamespaceV1(
-                    NoctwebNamespaceClaimRequestV1(
+                .claimNoctwebNamespaceV2(
+                    NoctwebNamespaceClaimRequestV2(
                         identity: identity
                     )
                 )
@@ -732,7 +732,7 @@ public final class RelayServer {
                     retryable: true,
                     respondingTo: request
                 )
-            } catch is NoctwebNamespaceLedgerErrorV1 {
+            } catch is NoctwebNamespaceLedgerErrorV2 {
                 return .error(
                     "Noctweb namespace claim is invalid or conflicts with ownership.",
                     code: .conflict,
@@ -805,7 +805,7 @@ public final class RelayServer {
                     retryable: true,
                     respondingTo: request
                 )
-            } catch is NoctwebNamespaceLedgerErrorV1 {
+            } catch is NoctwebNamespaceLedgerErrorV2 {
                 return .error(
                     "Noctweb namespace rotation proof is invalid.",
                     code: .authenticationRequired,
@@ -930,7 +930,7 @@ public final class RelayServer {
                     )
                 }
                 let sourceIdentity = try makeCurrentSignedRelayIdentity()
-                let delivery = try FederatedOpaqueRouteDeliveryV1.signed(
+                let delivery = try FederatedOpaqueRouteDeliveryV2.signed(
                     sourceIdentity: sourceIdentity,
                     sourceKey: requiredRelayIdentityKeyMaterial(),
                     destinationRelayID: payload.destinationRelayID,
@@ -1240,6 +1240,14 @@ public final class RelayServer {
             case .info:
                 var info = configuration.makeInfo()
                 if configuration.kind == .coordinator {
+                    guard let coordinatorDirectoryPublicKey else {
+                        return .error(
+                            "Coordinator directory signing is unavailable.",
+                            code: .unavailable,
+                            retryable: true,
+                            respondingTo: request
+                        )
+                    }
                     info.coordinatorReportedRelayCount = await store.listFederationNodes(
                         ListFederationNodesRequest(
                             mode: configuration.federation.mode,
@@ -1253,28 +1261,22 @@ public final class RelayServer {
                     let hints = knownOpenFederationPeers()
                     info.knownOpenPeers = hints.isEmpty ? nil : hints
                 }
-                if relayIdentityKeyMaterial != nil {
-                    let endpoints = advertisedIdentityEndpoints(configuration: configuration)
-                    guard !endpoints.isEmpty else {
-                        return .error(
-                            "Relay identity requires an advertised endpoint.",
-                            code: .unavailable,
-                            respondingTo: request
-                        )
-                    }
-                    do {
-                        info = try makeCurrentSignedRelayInfo(
-                            base: info,
-                            at: info.advertisedAt
-                        )
-                    } catch {
-                        return .error(
-                            "Relay identity signing is unavailable.",
-                            code: .unavailable,
-                            retryable: true,
-                            respondingTo: request
-                        )
-                    }
+                guard !advertisedIdentityEndpoints(configuration: configuration).isEmpty else {
+                    return .error(
+                        "Relay identity requires an advertised endpoint.",
+                        code: .unavailable,
+                        respondingTo: request
+                    )
+                }
+                do {
+                    info = try makeCurrentSignedRelayInfo(base: info, at: info.advertisedAt)
+                } catch {
+                    return .error(
+                        "Relay identity signing is unavailable.",
+                        code: .unavailable,
+                        retryable: true,
+                        respondingTo: request
+                    )
                 }
                 return .success(.relayInfo(info), respondingTo: request)
             default:
@@ -1612,7 +1614,7 @@ public final class RelayServer {
                     now: now
                 )
                 let resolution =
-                    try NoctweaveNetHostNameResolutionV1.signed(
+                    try NoctweaveNetHostNameResolutionV3.signed(
                         binding: stored,
                         updatedAt: now,
                         signer:
@@ -1621,6 +1623,18 @@ public final class RelayServer {
                     )
                 return .success(
                     .netHostNameResolution(resolution),
+                    respondingTo: request
+                )
+            } catch RelayNoctwebHostStoreError.invalidRequest {
+                return .error(
+                    "Noctweb name publisher signature is invalid.",
+                    code: .invalidRequest,
+                    respondingTo: request
+                )
+            } catch RelayNoctwebHostStoreError.capacityExceeded {
+                return .error(
+                    "Host name capacity reached.",
+                    code: .capacity,
                     respondingTo: request
                 )
             } catch RelayNoctwebHostStoreError.conflict {
@@ -1698,7 +1712,7 @@ public final class RelayServer {
                     )
                 }
                 let resolution =
-                    try NoctweaveNetHostNameResolutionV1.signed(
+                    try NoctweaveNetHostNameResolutionV3.signed(
                         binding: binding,
                         updatedAt: now,
                         signer:
@@ -1987,7 +2001,7 @@ public final class RelayServer {
         ).permitsCapabilityTransport
     }
 
-    private func requiredRelayIdentityKeyMaterial() throws -> RelayIdentityKeyMaterialV1 {
+    private func requiredRelayIdentityKeyMaterial() throws -> RelayIdentityKeyMaterialV2 {
         guard let relayIdentityKeyMaterial else {
             throw RelayNetworkError.invalidResponse
         }
@@ -1997,11 +2011,11 @@ public final class RelayServer {
     private func makeCurrentSignedRelayIdentity(
         at date: Date = Date(),
         configuration requestedConfiguration: RelayConfiguration? = nil
-    ) throws -> SignedRelayIdentityClaimV1 {
+    ) throws -> SignedRelayIdentityClaimV2 {
         let wallClockTimestamp = floor(date.timeIntervalSince1970)
         guard wallClockTimestamp.isFinite,
               wallClockTimestamp >= 0,
-              wallClockTimestamp <= Double(RelayIdentityV1.maximumSequence) else {
+              wallClockTimestamp <= Double(RelayIdentityV2.maximumSequence) else {
             throw RelayNetworkError.invalidResponse
         }
         let configuration = requestedConfiguration ?? self.configuration
@@ -2011,7 +2025,7 @@ public final class RelayServer {
             throw RelayNetworkError.invalidResponse
         }
         let keyMaterial = try requiredRelayIdentityKeyMaterial()
-        let capabilityDigest = try RelayIdentityClaimV1.capabilityDigest(
+        let capabilityDigest = try RelayIdentityClaimV2.capabilityDigest(
             for: capabilities
         )
         relayIdentitySequenceLock.lock()
@@ -2019,7 +2033,7 @@ public final class RelayServer {
         if let cachedRelayIdentity,
            cachedRelayIdentity.claim.expiresAt
             > date.addingTimeInterval(
-                RelayIdentityV1.maximumClockSkew
+                RelayIdentityV2.maximumClockSkew
             ),
            cachedRelayIdentity.claim.relayKind == configuration.kind,
            cachedRelayIdentity.claim.federationMode
@@ -2037,7 +2051,7 @@ public final class RelayServer {
             == endpoints.map(endpointKey).sorted() {
             return cachedRelayIdentity
         }
-        guard relayIdentityClaimSequence < RelayIdentityV1.maximumSequence else {
+        guard relayIdentityClaimSequence < RelayIdentityV2.maximumSequence else {
             throw RelayNetworkError.invalidResponse
         }
         let wallClock = Int(wallClockTimestamp)
@@ -2091,7 +2105,7 @@ public final class RelayServer {
     }
 
     private func isAdmittedNoctwebNamespaceClaim(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         configuration: RelayConfiguration
     ) async throws -> Bool {
         guard let suffix = identity.claim.noctwebSuffix,
@@ -2174,7 +2188,7 @@ public final class RelayServer {
     }
 
     private func manualTrustedEndpoints(
-        for identity: SignedRelayIdentityClaimV1,
+        for identity: SignedRelayIdentityClaimV2,
         configuration: RelayConfiguration
     ) -> [RelayEndpoint] {
         var seen = Set<String>()
@@ -2188,7 +2202,7 @@ public final class RelayServer {
     }
 
     private func liveFederationIdentityMatches(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         at endpoint: RelayEndpoint,
         configuration: RelayConfiguration,
         requireSuffix: Bool
@@ -2218,7 +2232,7 @@ public final class RelayServer {
 
     private func namespaceDirectoryRecord(
         _ record: FederationNodeRecord,
-        admits identity: SignedRelayIdentityClaimV1,
+        admits identity: SignedRelayIdentityClaimV2,
         at endpoint: RelayEndpoint,
         federation: FederationDescriptor
     ) -> Bool {
@@ -2239,7 +2253,7 @@ public final class RelayServer {
         _ record: FederationNodeRecord,
         at endpoint: RelayEndpoint,
         federation: FederationDescriptor
-    ) -> SignedRelayIdentityClaimV1? {
+    ) -> SignedRelayIdentityClaimV2? {
         guard endpointKey(record.endpoint) == endpointKey(endpoint),
               record.expiresAt > Date(),
               record.relayInfo.isStructurallyValid,
@@ -2336,9 +2350,9 @@ public final class RelayServer {
     }
 
     private func makeNoctwebNamespaceSnapshot(
-        for request: NoctwebNamespaceSnapshotRequestV1,
+        for request: NoctwebNamespaceSnapshotRequestV2,
         at now: Date = Date()
-    ) async throws -> NoctwebNamespaceSnapshotV1 {
+    ) async throws -> NoctwebNamespaceSnapshotV2 {
         let configuration = configuration
         guard request.federationMode == configuration.federation.mode,
               request.federationName == configuration.federation.name else {
@@ -2346,7 +2360,7 @@ public final class RelayServer {
         }
 
         // Snapshot reads must not bypass claim admission or mutate ownership.
-        let ledger = try NoctwebNamespaceLedgerV1(
+        let ledger = try NoctwebNamespaceLedgerV2(
             records: await noctwebNamespaceRuntime.records()
         )
         let payload = try ledger.snapshotPayload(
@@ -2370,7 +2384,7 @@ public final class RelayServer {
 
     private func authenticatedFederationPeer(
         destination: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1,
+        expectedRelayID: RelayIdentityIDV2,
         requiredModule: String = "nw.federation-forward",
         allowedKinds: Set<RelayKind> = [.standard]
     ) async throws -> (info: RelayInfo, endpoint: RelayEndpoint) {
@@ -2466,7 +2480,7 @@ public final class RelayServer {
 
     private func federationMembershipRecord(
         destination: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1
+        expectedRelayID: RelayIdentityIDV2
     ) async throws -> FederationNodeRecord? {
         let configuration = configuration
         guard configuration.federation.mode != .solo else {
@@ -2548,7 +2562,7 @@ public final class RelayServer {
     }
 
     private func isAuthenticatedFederationMember(
-        _ identity: SignedRelayIdentityClaimV1
+        _ identity: SignedRelayIdentityClaimV2
     ) async throws -> Bool {
         let configuration = configuration
         guard try identity.verifyThrowing(at: Date()),
@@ -2605,7 +2619,7 @@ public final class RelayServer {
     private func isValidFederationPeerInfo(
         _ info: RelayInfo,
         endpoint: RelayEndpoint,
-        expectedRelayID: RelayIdentityIDV1,
+        expectedRelayID: RelayIdentityIDV2,
         requiredModule: String,
         allowedKinds: Set<RelayKind>
     ) throws -> Bool {
@@ -3514,84 +3528,84 @@ private struct CuratedMemberIdentityKey: Hashable {
     let kind: RelayKind
 }
 
-private actor NoctwebNamespaceRuntimeV1 {
-    private var ledger: NoctwebNamespaceLedgerV1
+private actor NoctwebNamespaceRuntimeV2 {
+    private var ledger: NoctwebNamespaceLedgerV2
 
     init() {
-        ledger = NoctwebNamespaceLedgerV1()
+        ledger = NoctwebNamespaceLedgerV2()
     }
 
     func claim(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         now: Date = Date()
-    ) throws -> NoctwebNamespaceRecordV1 {
+    ) throws -> NoctwebNamespaceRecordV2 {
         try ledger.claim(identity, now: now)
         guard let suffix = identity.claim.noctwebSuffix,
               let record = ledger.record(for: suffix) else {
-            throw NoctwebNamespaceLedgerErrorV1.invalidClaim
+            throw NoctwebNamespaceLedgerErrorV2.invalidClaim
         }
         return record
     }
 
     func claim(
-        _ identity: SignedRelayIdentityClaimV1,
+        _ identity: SignedRelayIdentityClaimV2,
         ifConfigurationUnchanged configuration: RelayConfiguration,
         gate: NoctwebNamespacePolicyGate,
         now: Date = Date()
-    ) throws -> NoctwebNamespaceRecordV1 {
+    ) throws -> NoctwebNamespaceRecordV2 {
         try gate.withUnchanged(configuration) {
             try claim(identity, now: now)
         }
     }
 
     func rotate(
-        _ rotation: RelayIdentityRotationV1,
-        to newIdentity: SignedRelayIdentityClaimV1,
+        _ rotation: RelayIdentityRotationV2,
+        to newIdentity: SignedRelayIdentityClaimV2,
         now: Date = Date()
-    ) throws -> NoctwebNamespaceRecordV1 {
+    ) throws -> NoctwebNamespaceRecordV2 {
         try ledger.rotate(rotation, to: newIdentity, now: now)
         guard let suffix = newIdentity.claim.noctwebSuffix,
               let record = ledger.record(for: suffix) else {
-            throw NoctwebNamespaceLedgerErrorV1.invalidRotation
+            throw NoctwebNamespaceLedgerErrorV2.invalidRotation
         }
         return record
     }
 
     func rotate(
-        _ rotation: RelayIdentityRotationV1,
-        to newIdentity: SignedRelayIdentityClaimV1,
+        _ rotation: RelayIdentityRotationV2,
+        to newIdentity: SignedRelayIdentityClaimV2,
         ifConfigurationUnchanged configuration: RelayConfiguration,
         gate: NoctwebNamespacePolicyGate,
         now: Date = Date()
-    ) throws -> NoctwebNamespaceRecordV1 {
+    ) throws -> NoctwebNamespaceRecordV2 {
         try gate.withUnchanged(configuration) {
             try rotate(rotation, to: newIdentity, now: now)
         }
     }
 
     func release(
-        _ release: NoctwebNamespaceReleaseV1,
+        _ release: NoctwebNamespaceReleaseV2,
         now: Date = Date()
-    ) throws -> NoctwebNamespaceRecordV1 {
+    ) throws -> NoctwebNamespaceRecordV2 {
         try ledger.release(release, now: now)
         guard let record = ledger.record(for: release.suffix) else {
-            throw NoctwebNamespaceLedgerErrorV1.invalidRelease
+            throw NoctwebNamespaceLedgerErrorV2.invalidRelease
         }
         return record
     }
 
-    func records() -> [NoctwebNamespaceRecordV1] {
+    func records() -> [NoctwebNamespaceRecordV2] {
         ledger.records
     }
 
     func record(
         for suffix: NoctwebRelaySuffixV1
-    ) -> NoctwebNamespaceRecordV1? {
+    ) -> NoctwebNamespaceRecordV2? {
         ledger.record(for: suffix)
     }
 
-    func restore(_ records: [NoctwebNamespaceRecordV1]) throws {
-        ledger = try NoctwebNamespaceLedgerV1(records: records)
+    func restore(_ records: [NoctwebNamespaceRecordV2]) throws {
+        ledger = try NoctwebNamespaceLedgerV2(records: records)
     }
 }
 

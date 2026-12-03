@@ -25,7 +25,7 @@ final class HeadlessGroupOpaqueTransportTests: XCTestCase {
             proposedMembers: ownerRecord.signedState.members,
             proposedCredentials: ownerRecord.signedState.memberCredentials,
             proposedPermissions: ownerRecord.signedState.permissions,
-            proposedMetadataDigest: Data(repeating: 0x45, count: 32),
+            proposedMetadataDigest: Data(repeating: 0x45, count: GroupExperimentalParameters.active.digestBytes),
             idempotencyKey: Data(repeating: 0x46, count: 32),
             createdAt: now.addingTimeInterval(1)
         )
@@ -72,7 +72,7 @@ final class HeadlessGroupOpaqueTransportTests: XCTestCase {
             proposedMembers: ownerRecord.signedState.members,
             proposedCredentials: ownerRecord.signedState.memberCredentials,
             proposedPermissions: ownerRecord.signedState.permissions,
-            proposedMetadataDigest: Data(repeating: 0x42, count: 32),
+            proposedMetadataDigest: Data(repeating: 0x42, count: GroupExperimentalParameters.active.digestBytes),
             idempotencyKey: Data(repeating: 0x43, count: 32),
             transportRouteSets: [],
             createdAt: now.addingTimeInterval(1)
@@ -473,8 +473,8 @@ final class HeadlessGroupOpaqueTransportTests: XCTestCase {
     private func makeOwnerRecord(at date: Date) throws -> GroupRuntimeRecord {
         let groupID = UUID()
         let memberHandle = GroupScopedMemberHandleV2.generate()
-        let signingKey = try SigningKeyPair.generate()
-        let agreementKey = try AgreementKeyPair.generate()
+        let signingKey = try GroupSigningKeyPairV2.generate()
+        let agreementKey = try GroupAgreementKeyPairV2.generate()
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupID,
             memberHandle: memberHandle,
@@ -547,8 +547,8 @@ final class HeadlessGroupOpaqueTransportTests: XCTestCase {
         local: LocalGroupCredentialV2
     ) {
         let memberHandle = GroupScopedMemberHandleV2.generate()
-        let signingKey = try SigningKeyPair.generate()
-        let agreementKey = try AgreementKeyPair.generate()
+        let signingKey = try GroupSigningKeyPairV2.generate()
+        let agreementKey = try GroupAgreementKeyPairV2.generate()
         let admission = try GroupCredentialAdmissionV2.create(
             groupId: groupID,
             memberHandle: memberHandle,

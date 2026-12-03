@@ -69,7 +69,7 @@ final class CuratedFederationAdmissionTests: XCTestCase {
             description: "local coordinator started"
         )
         defer { coordinatorA.stop() }
-        let nodeKey = try RelayIdentityKeyMaterialV1.generate()
+        let nodeKey = try RelayIdentityKeyMaterialV2.generate()
         let suffix = NoctwebRelaySuffixV1(rawValue: ".coordinatorpeer")!
         let node = RelayServer(
             store: RelayStore(storeURL: nil),
@@ -92,8 +92,8 @@ final class CuratedFederationAdmissionTests: XCTestCase {
         )
         let nodeInfo = try await relayInfo(nodeEndpoint)
         let identity = try XCTUnwrap(nodeInfo.relayIdentity)
-        let claim = RelayRequest.claimNoctwebNamespaceV1(
-            NoctwebNamespaceClaimRequestV1(identity: identity)
+        let claim = RelayRequest.claimNoctwebNamespaceV2(
+            NoctwebNamespaceClaimRequestV2(identity: identity)
         )
         let client = RelayClient(endpoint: coordinatorAEndpoint)
         let rejected = try await client.send(claim)
@@ -169,7 +169,7 @@ final class CuratedFederationAdmissionTests: XCTestCase {
             staleMirror, coordinatorAPin, coordinatorBPin
         ]
 
-        let nodeKey = try RelayIdentityKeyMaterialV1.generate()
+        let nodeKey = try RelayIdentityKeyMaterialV2.generate()
         let nodeSuffix = NoctwebRelaySuffixV1(rawValue: ".curatednode")!
         let node = RelayServer(
             store: RelayStore(storeURL: nil),
@@ -191,7 +191,7 @@ final class CuratedFederationAdmissionTests: XCTestCase {
             token: token
         )
 
-        let destinationKey = try RelayIdentityKeyMaterialV1.generate()
+        let destinationKey = try RelayIdentityKeyMaterialV2.generate()
         let destination = RelayServer(
             store: RelayStore(storeURL: nil),
             configuration: RelayConfiguration(
@@ -231,8 +231,8 @@ final class CuratedFederationAdmissionTests: XCTestCase {
 
         let nodeInfo = try await relayInfo(nodeEndpoint)
         let nodeIdentity = try XCTUnwrap(nodeInfo.relayIdentity)
-        let claim = RelayRequest.claimNoctwebNamespaceV1(
-            NoctwebNamespaceClaimRequestV1(identity: nodeIdentity)
+        let claim = RelayRequest.claimNoctwebNamespaceV2(
+            NoctwebNamespaceClaimRequestV2(identity: nodeIdentity)
         )
         let destinationClient = RelayClient(endpoint: destinationEndpoint)
         let firstClaim = try await destinationClient.send(claim)
@@ -241,7 +241,7 @@ final class CuratedFederationAdmissionTests: XCTestCase {
         XCTAssertFalse(firstRecords.contains { $0.suffix == nodeSuffix })
 
         let inboundAppend = try await makeAppend(on: destinationEndpoint)
-        let delivery = try FederatedOpaqueRouteDeliveryV1.signed(
+        let delivery = try FederatedOpaqueRouteDeliveryV2.signed(
             sourceIdentity: nodeIdentity,
             sourceKey: nodeKey,
             destinationRelayID: destinationKey.relayID,
