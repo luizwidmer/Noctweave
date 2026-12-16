@@ -128,6 +128,17 @@ safe only while the host publishes the HTTP port to `127.0.0.1`; network
 exposure forces the assertion off. Do not set it manually for a publicly bound
 container port.
 
+## Open federation discovery
+
+Select **Open** in the operator panel and enable **Automatic discovery**.
+Set your public HTTPS address, Noctweb suffix and shared federation name.
+Enter a shared HTTPS bootstrap URL once, or supply it in the deployment
+configuration. The first relay can leave this blank. **Check discovery**
+shows how many other relay endpoints have current signed records.
+
+See [Open federation setup](OPERATOR_REFERENCE.md#open-federation-discovery)
+for command-line settings, bootstrap availability and privacy.
+
 ## Features
 
 | Capability | Purpose |

@@ -79,6 +79,7 @@ public actor DirectV5Delivery {
 
     enum AttachmentUploadStep: @unchecked Sendable {
         case request(RelayRequest)
+        case chunks([MediaBlobUploadRequestV1])
         case prepared(Outbound)
     }
 
@@ -96,6 +97,7 @@ public actor DirectV5Delivery {
     enum AttachmentUploadReceipt: @unchecked Sendable {
         case created(MediaBlobCreatedV1)
         case uploaded(MediaBlobChunkV1)
+        case batch([MediaBlobChunkV1])
     }
 
     public let relationshipID: UUID
@@ -129,6 +131,15 @@ public actor DirectV5Delivery {
     public func enqueueAttachment(
         _ bytes: Data, mimeType: String, ttlSeconds: Int = DirectV5Attachment.defaultTTLSeconds, transactionID: UUID
     ) async throws -> Outbound {
+        try await enqueueAttachment(bytes, mimeType: mimeType, ttlSeconds: ttlSeconds,
+                                    transactionID: transactionID, onCheckpoint: nil)
+    }
+
+    /// Reports the contiguous number of chunks durably acknowledged, not message delivery.
+    public func enqueueAttachment(
+        _ bytes: Data, mimeType: String, ttlSeconds: Int = DirectV5Attachment.defaultTTLSeconds,
+        transactionID: UUID, onCheckpoint: (@Sendable (Int) async -> Void)?
+    ) async throws -> Outbound {
         guard !performingRelayWork else { throw Failure.relayOperationInProgress }
         performingRelayWork = true
         defer { performingRelayWork = false }
@@ -137,7 +148,7 @@ public actor DirectV5Delivery {
             bytes, mimeType: mimeType, ttlSeconds: ttlSeconds, transactionID: transactionID,
             relationshipID: relationshipID, endpoint: client.endpoint
         )
-        return try await finishAttachmentUpload(start)
+        return try await finishAttachmentUpload(start, onCheckpoint: onCheckpoint)
     }
 
     /// Resumes an anchored attachment transaction using its stored encrypted chunks.
@@ -151,30 +162,64 @@ public actor DirectV5Delivery {
         return try await finishAttachmentUpload(start)
     }
 
-    private func finishAttachmentUpload(_ start: AttachmentUploadStart) async throws -> Outbound {
+    private func finishAttachmentUpload(
+        _ start: AttachmentUploadStart, onCheckpoint: (@Sendable (Int) async -> Void)? = nil
+    ) async throws -> Outbound {
         let attempt: AttachmentUploadAttempt
         switch start {
         case .prepared(let outbound): return outbound
         case .upload(let staged): attempt = staged
         }
+        var retries = 0
         do {
             while true {
+                try Task.checkCancellation()
                 let step = try await stateStore.nextDirectV5AttachmentUploadStep(
-                    attempt, relationshipID: relationshipID, endpoint: client.endpoint
+                    attempt, relationshipID: relationshipID, endpoint: client.endpoint,
+                    limit: DirectV5AttachmentUpload.checkpointChunks
                 )
-                switch step {
-                case .prepared(let outbound):
-                    return outbound
-                case .request(let request):
-                    let receipt: AttachmentUploadReceipt
-                    switch try await send(request) {
-                    case .mediaBlobCreated(let created): receipt = .created(created)
-                    case .mediaBlobChunk(let uploaded): receipt = .uploaded(uploaded)
-                    default: throw Failure.invalidRelayResponse
+                let receipt: AttachmentUploadReceipt
+                do {
+                    switch step {
+                    case .prepared(let outbound):
+                        return outbound
+                    case .chunks(let requests):
+                        // All requests are already encrypted and anchored. Retrying
+                        // a partial batch reuses the same idempotency keys.
+                        let chunks = try await withThrowingTaskGroup(of: MediaBlobChunkV1.self) { group in
+                            for request in requests {
+                                group.addTask {
+                                    guard case .mediaBlobChunk(let chunk) = try await self.send(.uploadMediaBlobV1(request)),
+                                          chunk.blobID == request.blobID, chunk.chunkIndex == request.chunkIndex,
+                                          chunk.payload == request.payload else { throw Failure.invalidRelayResponse }
+                                    return chunk
+                                }
+                            }
+                            var results: [MediaBlobChunkV1] = []
+                            for try await chunk in group { results.append(chunk) }
+                            return results.sorted { $0.chunkIndex < $1.chunkIndex }
+                        }
+                        receipt = .batch(chunks)
+                    case .request(let request):
+                        switch try await send(request) {
+                        case .mediaBlobCreated(let created): receipt = .created(created)
+                        case .mediaBlobChunk(let uploaded): receipt = .uploaded(uploaded)
+                        default: throw Failure.invalidRelayResponse
+                        }
                     }
-                    try await stateStore.recordDirectV5AttachmentUploadReceipt(
-                        receipt, attempt: attempt, relationshipID: relationshipID, endpoint: client.endpoint
-                    )
+                } catch Failure.relayRejected(code: .rateLimited, retryable: true) {
+                    try await pauseForMediaLimit(&retries)
+                    continue
+                }
+                try Task.checkCancellation()
+                try await stateStore.recordDirectV5AttachmentUploadReceipt(
+                    receipt, attempt: attempt, relationshipID: relationshipID, endpoint: client.endpoint
+                )
+                switch receipt {
+                case .created: break
+                case .uploaded(let chunk): await onCheckpoint?(chunk.chunkIndex + 1)
+                case .batch(let chunks):
+                    if let last = chunks.last { await onCheckpoint?(last.chunkIndex + 1) }
                 }
             }
         } catch DirectV5AttachmentUpload.Failure.expired {
@@ -340,6 +385,15 @@ public actor DirectV5Delivery {
         return entry.delivery?.inbox.map(ReceivedMessage.init) ?? []
     }
 
+    // A large upload and download behind the same NAT can share one quota.
+    // Bound waiting across the entire transfer, even when a peer keeps throttling.
+    private func pauseForMediaLimit(_ retries: inout Int) async throws {
+        guard retries < 6 else { throw Failure.relayRejected(code: .rateLimited, retryable: true) }
+        let delay = 1 << retries
+        retries += 1
+        try await Task.sleep(for: .seconds(delay))
+    }
+
     /// Downloads a committed attachment and returns bytes only after verifying the complete content.
     public func fetchAttachment(at counter: UInt64) async throws -> Data {
         guard counter > 0 else { throw Failure.invalidCounter }
@@ -358,11 +412,20 @@ public actor DirectV5Delivery {
         bytes.reserveCapacity(descriptor.metadata.byteCount)
         var verified = false
         defer { if !verified { bytes.secureWipe() } }
+        var retries = 0
         for index in 0..<descriptor.metadata.chunkCount {
-            try Task.checkCancellation()
-            try await requireCommittedAttachment(item)
             let request = MediaBlobFetchRequestV1(blobID: descriptor.metadata.id, blobCapability: capability, chunkIndex: index)
-            let body = try await send(.fetchMediaBlobV1(request))
+            let body: RelaySuccessBody
+            while true {
+                try Task.checkCancellation()
+                try await requireCommittedAttachment(item)
+                do {
+                    body = try await send(.fetchMediaBlobV1(request))
+                    break
+                } catch Failure.relayRejected(code: .rateLimited, retryable: true) {
+                    try await pauseForMediaLimit(&retries)
+                }
+            }
             guard case .mediaBlobChunk(let response) = body, response.blobID == request.blobID,
                   response.chunkIndex == index else { throw Failure.invalidRelayResponse }
             var chunk = try descriptor.openChunk(response.payload, index: index, binding: binding)

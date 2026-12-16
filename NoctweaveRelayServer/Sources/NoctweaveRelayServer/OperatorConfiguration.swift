@@ -70,6 +70,7 @@ struct OperatorEditableConfiguration: Codable, Equatable {
     var mediaBlobsEnabled: Bool?
     var pairingLobbyEnabled: Bool?
     var relayPeerExchangeLimit: Int
+    var openFederationDHTSeeds: [String]?
     var openFederationDHTEnabled: Bool
     var openFederationDHTMaxRecords: Int?
     var openFederationDHTMaxRecordsPerHost: Int?
@@ -142,6 +143,7 @@ struct OperatorEditableConfiguration: Codable, Equatable {
         relayPeerExchangeLimit = configuration.federation.mode == .open
             ? (configuration.relayPeerExchangeLimit ?? 0)
             : 0
+        openFederationDHTSeeds = (configuration.openFederationDHTSeeds ?? []).map(operatorRelayEndpointString)
         openFederationDHTEnabled = configuration.federation.mode == .open
             && configuration.openFederationDHTEnabled
         openFederationDHTMaxRecords = configuration.openFederationDHTMaxRecords
@@ -298,6 +300,24 @@ struct OperatorEditableConfiguration: Codable, Equatable {
         let mixnetTransport = try validatedMixnetTransport(current: current, onionTransport: onionTransport)
         let wakeSupport = try validatedWakeSupport(current: current)
         let iceService = try validatedICEService(current: current)
+        let currentSeeds = current.openFederationDHTSeeds ?? []
+        let seeds = try endpointList(
+            openFederationDHTSeeds ?? currentSeeds.map(operatorRelayEndpointString),
+            field: "openFederationDHTSeeds", maximum: 8, current: currentSeeds
+        )
+        guard seeds.allSatisfy({ $0.useTLS && $0.transport == .http }) else {
+            throw OperatorConfigurationError.invalidField("openFederationDHTSeeds")
+        }
+        if mode == .open && openFederationDHTEnabled {
+            guard normalizedFederationName.lowercased().utf8.count <= 128 else {
+                throw OperatorConfigurationError.invalidField("federationName")
+            }
+            if !seeds.isEmpty && (endpoint?.useTLS != true || endpoint?.transport != .http) {
+                throw OperatorConfigurationError.unsupportedTransition(
+                    "Set your public HTTPS relay address before joining through a DHT bootstrap."
+                )
+            }
+        }
         let dhtMaxRecords = openFederationDHTMaxRecords ?? current.openFederationDHTMaxRecords
         let dhtMaxPerHost = openFederationDHTMaxRecordsPerHost ?? current.openFederationDHTMaxRecordsPerHost
         let dhtMaxQuery = openFederationDHTMaxQueryRecords ?? current.openFederationDHTMaxQueryRecords
@@ -357,6 +377,7 @@ struct OperatorEditableConfiguration: Codable, Equatable {
             coordinatorHeartbeatSeconds: heartbeat,
             coordinatorDirectoryMaxStalenessSeconds: staleness,
             relayPeerExchangeLimit: activeFederationMode == .open ? relayPeerExchangeLimit : 0,
+            openFederationDHTSeeds: seeds,
             openFederationDHTEnabled: activeFederationMode == .open && openFederationDHTEnabled,
             openFederationDHTMaxRecords: dhtMaxRecords,
             openFederationDHTMaxRecordsPerHost: dhtMaxPerHost,
@@ -416,6 +437,7 @@ struct OperatorEditableConfiguration: Codable, Equatable {
             coordinatorHeartbeatSeconds: config.coordinatorHeartbeatSeconds,
             coordinatorDirectoryMaxStalenessSeconds: config.coordinatorDirectoryMaxStalenessSeconds,
             relayPeerExchangeLimit: config.relayPeerExchangeLimit,
+            openFederationDHTSeeds: config.openFederationDHTSeeds,
             openFederationDHTEnabled: config.openFederationDHTEnabled,
             openFederationDHTMaxRecords: config.openFederationDHTMaxRecords,
             openFederationDHTMaxRecordsPerHost: config.openFederationDHTMaxRecordsPerHost,
@@ -469,6 +491,7 @@ struct OperatorEditableConfiguration: Codable, Equatable {
         config.coordinatorHeartbeatSeconds = updated.coordinatorHeartbeatSeconds ?? config.coordinatorHeartbeatSeconds
         config.coordinatorDirectoryMaxStalenessSeconds = updated.coordinatorDirectoryMaxStalenessSeconds ?? config.coordinatorDirectoryMaxStalenessSeconds
         config.relayPeerExchangeLimit = updated.relayPeerExchangeLimit ?? 0
+        config.openFederationDHTSeeds = updated.openFederationDHTSeeds ?? []
         config.openFederationDHTEnabled = updated.openFederationDHTEnabled
         config.openFederationDHTMaxRecords = updated.openFederationDHTMaxRecords
         config.openFederationDHTMaxRecordsPerHost = updated.openFederationDHTMaxRecordsPerHost

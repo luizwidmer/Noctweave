@@ -118,6 +118,7 @@ final class OpenFederationDHTNativeOverlayTransport: OpenFederationDHTTransport 
         var firstError: Error?
         var delivered = false
         for endpoint in seedEndpoints.prefix(maxVisitedEndpoints) {
+            try Task.checkCancellation()
             do {
                 let response = try await client.send(request, to: endpoint)
                 if case .empty? = response.successBody {
@@ -147,6 +148,7 @@ final class OpenFederationDHTNativeOverlayTransport: OpenFederationDHTTransport 
         var firstError: Error?
 
         while !queue.isEmpty, visited.count < maxVisitedEndpoints, records.count < boundedLimit {
+            try Task.checkCancellation()
             let endpoint = queue.removeFirst()
             let endpointKey = Self.key(for: endpoint)
             guard !visited.contains(endpointKey) else {
@@ -155,8 +157,9 @@ final class OpenFederationDHTNativeOverlayTransport: OpenFederationDHTTransport 
             visited.insert(endpointKey)
 
             do {
-                let infoResponse = try await client.send(.info(), to: endpoint)
-                if case .relayInfo(let relayInfo)? = infoResponse.successBody,
+                if maxPeerHintsPerEndpoint > 0,
+                   let infoResponse = try? await client.send(.info(), to: endpoint),
+                   case .relayInfo(let relayInfo)? = infoResponse.successBody,
                    let hints = relayInfo.knownOpenPeers {
                     for hint in hints.prefix(maxPeerHintsPerEndpoint) {
                         guard Self.isPermittedEndpoint(hint) else { continue }

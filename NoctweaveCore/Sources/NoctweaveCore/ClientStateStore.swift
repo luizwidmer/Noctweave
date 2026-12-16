@@ -1050,7 +1050,8 @@ public actor ClientStateStore {
     }
 
     func nextDirectV5AttachmentUploadStep(
-        _ attempt: DirectV5Delivery.AttachmentUploadAttempt, relationshipID: UUID, endpoint: RelayEndpoint
+        _ attempt: DirectV5Delivery.AttachmentUploadAttempt, relationshipID: UUID, endpoint: RelayEndpoint,
+        limit: Int = 1
     ) throws -> DirectV5Delivery.AttachmentUploadStep {
         try updateDirectV5Delivery(relationshipID: relationshipID, endpoint: endpoint) { entry, routing, now in
             guard var delivery = entry.delivery else { throw DirectV5Delivery.Failure.staleOperation }
@@ -1067,8 +1068,10 @@ public actor ClientStateStore {
             if upload.expiresAt == nil {
                 return .request(.createMediaBlobV1(try upload.createRequest(binding: binding)))
             }
-            if let request = try upload.nextUploadRequest(binding: binding, at: now) {
-                return .request(.uploadMediaBlobV1(request))
+            let requests = try upload.nextUploadRequests(binding: binding, at: now, limit: limit)
+            if let first = requests.first {
+                if requests.count == 1 { return .request(.uploadMediaBlobV1(first)) }
+                return .chunks(requests)
             }
             guard upload.isReady(at: now), let expiresAt = upload.expiresAt else {
                 throw DirectV5Delivery.Failure.staleOperation
@@ -1109,6 +1112,12 @@ public actor ClientStateStore {
                 try upload.acceptCreate(created, binding: entry.snapshot.attachmentBinding(sender: entry.snapshot.role), at: now)
             case .uploaded(let chunk):
                 try upload.acceptUpload(chunk, at: now)
+            case .batch(let chunks):
+                guard (1...DirectV5AttachmentUpload.checkpointChunks).contains(chunks.count) else {
+                    throw DirectV5AttachmentUpload.Failure.invalidUploadReceipt
+                }
+                // Commit only after every receipt matches the anchored upload.
+                for chunk in chunks { try upload.acceptUpload(chunk, at: now) }
             }
             delivery.attachmentUpload = upload
             entry.delivery = delivery

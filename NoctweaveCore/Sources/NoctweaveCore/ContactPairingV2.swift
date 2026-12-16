@@ -885,3 +885,46 @@ private struct ContactPairingCodingKey: CodingKey {
         self.intValue = intValue
     }
 }
+
+#if DEBUG
+// Offline history for UI tests. No external invitations, endpoints or key material.
+extension ContactPairingHandshakeV2 {
+    @_spi(Testing)
+    public static func historyFixture(localName: String, peerName: String, now: Date) throws -> PairwiseRelationshipV2 {
+        var offer = try makeOffer(createdAt: now, expiresAt: now.addingTimeInterval(300))
+        var ledger = RendezvousRedemptionLedgerV2()
+        return try establish(
+            pendingOffer: &offer.pending, invitation: offer.invitation,
+            offerer: makeFixtureParticipant(
+                pseudonym: peerName, relay: RelayEndpoint(host: "first.invalid", port: 443, useTLS: true, transport: .websocket),
+                createdAt: now
+            ),
+            responder: makeFixtureParticipant(
+                pseudonym: localName, relay: RelayEndpoint(host: "second.invalid", port: 443, useTLS: true, transport: .websocket),
+                createdAt: now
+            ),
+            ledger: &ledger, at: now.addingTimeInterval(1)
+        ).responderRelationship
+    }
+
+    private static func makeFixtureParticipant(
+        pseudonym: String,
+        relay: RelayEndpoint,
+        createdAt: Date
+    ) throws -> PreparedContactParticipantV2 {
+        let pending = try PendingContactParticipantV2.prepare(
+            relationshipPseudonym: pseudonym,
+            relay: relay,
+            createdAt: createdAt
+        )
+        let route = try OpaqueReceiveRouteV2.creating(
+            from: pending.routeCreateRequest,
+            presentedRenewCapability: pending.clientCapabilities.renewCapability,
+            existing: nil,
+            confidentialTransport: true,
+            receivedAt: createdAt
+        )
+        return try pending.activate(createdRoute: route)
+    }
+}
+#endif

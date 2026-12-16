@@ -1352,6 +1352,7 @@ struct RelayConfiguration: Codable, Equatable {
     var coordinatorHeartbeatSeconds: Int?
     var coordinatorDirectoryMaxStalenessSeconds: Int?
     var relayPeerExchangeLimit: Int?
+    var openFederationDHTSeeds: [RelayEndpoint]?
     var openFederationDHTEnabled: Bool
     var openFederationDHTMaxRecords: Int
     var openFederationDHTMaxRecordsPerHost: Int
@@ -1403,6 +1404,7 @@ struct RelayConfiguration: Codable, Equatable {
         coordinatorHeartbeatSeconds: Int? = nil,
         coordinatorDirectoryMaxStalenessSeconds: Int? = 300,
         relayPeerExchangeLimit: Int? = 12,
+        openFederationDHTSeeds: [RelayEndpoint] = [],
         openFederationDHTEnabled: Bool = false,
         openFederationDHTMaxRecords: Int = 256,
         openFederationDHTMaxRecordsPerHost: Int = 4,
@@ -1477,6 +1479,7 @@ struct RelayConfiguration: Codable, Equatable {
         self.coordinatorHeartbeatSeconds = coordinatorHeartbeatSeconds.map { min(max($0, 15), 3_600) }
         self.coordinatorDirectoryMaxStalenessSeconds = coordinatorDirectoryMaxStalenessSeconds.map { min(max($0, 30), 86_400) }
         self.relayPeerExchangeLimit = relayPeerExchangeLimit.map { min(max($0, 0), 128) }
+        self.openFederationDHTSeeds = openFederationDHTSeeds
         self.openFederationDHTEnabled = openFederationDHTEnabled
         self.openFederationDHTMaxRecords = min(max(1, openFederationDHTMaxRecords), 256)
         self.openFederationDHTMaxRecordsPerHost = min(max(1, openFederationDHTMaxRecordsPerHost), 16)
@@ -1618,7 +1621,7 @@ struct RelayConfiguration: Codable, Equatable {
     }
 
     var advertisedOpenFederationDiscovery: OpenFederationDiscoverySupport? {
-        guard federation.mode == .open, kind != .coordinator else {
+        guard federation.mode == .open, kind != .coordinator, kind != .host, kind != .passthrough else {
             return nil
         }
         let peerLimit = max(0, relayPeerExchangeLimit ?? 0)
@@ -1629,7 +1632,7 @@ struct RelayConfiguration: Codable, Equatable {
             dhtNodeEnabled: openFederationDHTEnabled,
             peerExchangeEnabled: peerLimit > 0,
             peerExchangeLimit: peerLimit,
-            requirePublicEndpoint: !allowPrivateFederationEndpoints,
+            requirePublicEndpoint: openFederationDHTEnabled || !allowPrivateFederationEndpoints,
             maxDHTRecords: openFederationDHTMaxRecords,
             maxDHTRecordsPerHost: openFederationDHTMaxRecordsPerHost,
             maxDHTQueryRecords: openFederationDHTMaxQueryRecords

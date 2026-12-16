@@ -1316,7 +1316,7 @@ final class RelayHandler: ChannelInboundHandler {
             return fetchCoordinatorNodeDirectory(request: listRequest, on: context.eventLoop)
                 .map { .success(.federationNodes(.init(nodes: $0)), respondingTo: request) }
         case .publishDHTRecord(let publish):
-            guard let dhtConfiguration = openFederationDHTConfiguration() else {
+            guard let dhtConfiguration = relayConfiguration.activeDHT else {
                 return failure("Open-federation DHT is available only on open non-coordinator relays.", code: .unavailable)
             }
             let expectedNamespace = OpenFederationDHTRecord.namespace(federationName: dhtConfiguration.federationName)
@@ -1348,7 +1348,7 @@ final class RelayHandler: ChannelInboundHandler {
             }
             return success(.empty)
         case .listDHTRecords(let list):
-            guard let dhtConfiguration = openFederationDHTConfiguration() else {
+            guard let dhtConfiguration = relayConfiguration.activeDHT else {
                 return failure("Open-federation DHT is available only on open non-coordinator relays.", code: .unavailable)
             }
             let expectedNamespace = OpenFederationDHTRecord.namespace(federationName: dhtConfiguration.federationName)
@@ -2637,22 +2637,6 @@ final class RelayHandler: ChannelInboundHandler {
         )
     }
 
-    private func openFederationDHTConfiguration() -> OpenFederationDHTDiscoveryConfiguration? {
-        guard relayConfiguration.federation.mode == .open,
-              relayConfiguration.kind != .coordinator,
-              relayConfiguration.openFederationDHTEnabled else {
-            return nil
-        }
-        return OpenFederationDHTDiscoveryConfiguration(
-            isEnabled: true,
-            federationName: relayConfiguration.federation.name,
-            requirePublicEndpoint: !relayConfiguration.allowPrivateFederationEndpoints,
-            maxRecords: relayConfiguration.openFederationDHTMaxRecords,
-            maxRecordsPerHost: relayConfiguration.openFederationDHTMaxRecordsPerHost,
-            maxQueryRecords: relayConfiguration.openFederationDHTMaxQueryRecords
-        )
-    }
-
     private func validateFederationRegistrationReachability(
         _ registration: FederationNodeRegistrationRequest,
         on eventLoop: EventLoop
@@ -3127,6 +3111,7 @@ final class RelayHandler: ChannelInboundHandler {
     }
 
     private func knownOpenFederationPeers() -> [RelayEndpoint] {
+        let relayConfiguration = currentRelayConfiguration
         guard relayConfiguration.federation.mode == .open,
               relayConfiguration.kind != .coordinator else {
             return []
@@ -3135,22 +3120,23 @@ final class RelayHandler: ChannelInboundHandler {
         guard limit > 0 else {
             return []
         }
-        let selfEndpoint = effectiveAdvertisedEndpoint()
+        let selfEndpoint = relayConfiguration.advertisedEndpoint ?? effectiveAdvertisedEndpoint()
         var seen = Set<String>()
+        if let selfEndpoint { seen.insert(federationEndpointKey(selfEndpoint)) }
         var peers: [RelayEndpoint] = []
+        if let policy = relayConfiguration.activeDHT {
+            for record in store.listOpenFederationDHTRecords(configuration: policy, limit: nil) {
+                guard seen.insert(federationEndpointKey(record.endpoint)).inserted else { continue }
+                peers.append(record.endpoint)
+                if peers.count == limit { return peers }
+            }
+        }
         for node in store.coordinatorDirectoryCacheSnapshot() {
             guard node.relayInfo.federation.mode == .open,
                   node.relayInfo.kind != .coordinator else {
                 continue
             }
-            if let selfEndpoint, node.endpoint == selfEndpoint {
-                continue
-            }
-            let key = "\(node.endpoint.host.lowercased()):\(node.endpoint.port):\(node.endpoint.useTLS ? 1 : 0):\(node.endpoint.transport.rawValue)"
-            if seen.contains(key) {
-                continue
-            }
-            seen.insert(key)
+            guard seen.insert(federationEndpointKey(node.endpoint)).inserted else { continue }
             peers.append(node.endpoint)
             if peers.count >= limit {
                 break

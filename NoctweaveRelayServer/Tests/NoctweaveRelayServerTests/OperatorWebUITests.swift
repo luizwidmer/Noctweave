@@ -271,6 +271,7 @@ final class OperatorWebUITests: XCTestCase {
         editable.federationMode = FederationMode.open.rawValue
         editable.federationName = "Noctweave Public"
         editable.federationAllowList = ["https://peer.example.org"]
+        editable.openFederationDHTSeeds = ["https://bootstrap.example.org"]
         editable.relayPeerExchangeLimit = 16
         editable.openFederationDHTEnabled = true
         editable.temporalBucketSeconds = 0
@@ -283,6 +284,9 @@ final class OperatorWebUITests: XCTestCase {
         XCTAssertEqual(updated.federation.mode, .open)
         XCTAssertTrue(updated.openFederationDHTEnabled)
         XCTAssertEqual(updated.relayPeerExchangeLimit, 16)
+        XCTAssertEqual(updated.openFederationDHTSeeds?.first?.host, "bootstrap.example.org")
+        editable.openFederationDHTSeeds = ["http://bootstrap.example.org"]
+        XCTAssertThrowsError(try editable.validatedConfiguration(from: base))
         XCTAssertEqual(updated.temporalBucketScheduleSeconds, [60, 120, 300])
     }
 

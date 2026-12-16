@@ -236,6 +236,41 @@ coordinator endpoints and signing keys. Open deployments may use DHT/PEX to
 discover candidates, but clients still require an explicit namespace signer
 set and threshold.
 
+### Open federation discovery
+
+Use the same federation name and a different public HTTPS endpoint and
+Noctweb suffix for each standard relay. For example, add these arguments to
+a relay serving the HTTP bridge behind a trusted TLS reverse proxy.
+
+```sh
+--federation-mode open \
+--federation-name community \
+--noctweb-relay-suffix garden \
+--advertised-endpoint https://garden.example.org \
+--trusted-reverse-proxy-tls true \
+--open-federation-dht-node true \
+--open-federation-dht-seed https://bootstrap.example.org
+```
+
+On the first relay omit the seed flag. Other deployments can share the same
+bootstrap configuration. Repeat the flag or set the comma-separated
+`NOCTWEAVE_OPEN_FEDERATION_DHT_SEEDS` (up to eight HTTPS URLs total).
+`NOCTWEAVE_OPEN_FEDERATION_DHT_NODE=true` enables discovery in open mode.
+No bootstrap service is bundled. A cold start needs a reachable bootstrap
+or an incoming announcement. Use several independent bootstraps for redundancy.
+The HTTPS bridge must accept unauthenticated DHT requests at `/relay`.
+Password-protected relays retain their access checks. The discovery worker
+never sends a relay password.
+
+The experimental native overlay exchanges signed records with up to three
+bootstrap endpoints and three learned contacts per round. It refreshes
+every two minutes after success and retries failures after 30 seconds.
+Records expire after ten minutes. The cache is in memory. Only public HTTPS
+contacts are dialed for discovery, even with private federation enabled.
+An announcement exposes the relay address, signing key, federation name and
+timing. Candidates can appear in peer exchange and receive signed namespace
+announcements. Existing identity and namespace checks still apply.
+
 The namespace module exposes signed `namespace`, `claim`, `rotate`, and
 `release` operations. Accepted mutations are propagated to a bounded peer set.
 Offline operation never releases a suffix. Rotation requires a proof signed by

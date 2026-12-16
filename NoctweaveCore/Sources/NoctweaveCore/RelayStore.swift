@@ -218,7 +218,9 @@ public actor RelayStore {
         configuration: OpenFederationDHTDiscoveryConfiguration,
         now: Date = Date()
     ) throws -> OpenFederationDHTDiscoveryIngestResult {
-        openFederationDHTCache.configuration = configuration
+        if openFederationDHTCache.configuration != configuration {
+            openFederationDHTCache = OpenFederationDHTCandidateCache(configuration: configuration)
+        }
         return try openFederationDHTCache.ingest(records, now: now)
     }
 
@@ -227,7 +229,9 @@ public actor RelayStore {
         now: Date = Date(),
         limit: Int?
     ) -> [OpenFederationDHTRecord] {
-        openFederationDHTCache.configuration = configuration
+        if openFederationDHTCache.configuration != configuration {
+            openFederationDHTCache = OpenFederationDHTCandidateCache(configuration: configuration)
+        }
         openFederationDHTCache.evictExpired(now: now)
         let boundedLimit = max(0, min(limit ?? configuration.maxQueryRecords, configuration.maxQueryRecords))
         guard boundedLimit > 0 else {

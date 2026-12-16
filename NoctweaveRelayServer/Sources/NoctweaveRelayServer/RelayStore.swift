@@ -339,7 +339,9 @@ final class RelayStore {
         now: Date = Date()
     ) throws -> OpenFederationDHTDiscoveryIngestResult {
         try performSync {
-            openFederationDHTCache.configuration = configuration
+            if openFederationDHTCache.configuration != configuration {
+                openFederationDHTCache = OpenFederationDHTCandidateCache(configuration: configuration)
+            }
             return try openFederationDHTCache.ingest(records, now: now)
         }
     }
@@ -350,7 +352,9 @@ final class RelayStore {
         limit: Int?
     ) -> [OpenFederationDHTRecord] {
         performSync {
-            openFederationDHTCache.configuration = configuration
+            if openFederationDHTCache.configuration != configuration {
+                openFederationDHTCache = OpenFederationDHTCandidateCache(configuration: configuration)
+            }
             openFederationDHTCache.evictExpired(now: now)
             let boundedLimit = max(0, min(limit ?? configuration.maxQueryRecords, configuration.maxQueryRecords))
             guard boundedLimit > 0 else {

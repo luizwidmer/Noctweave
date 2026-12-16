@@ -179,6 +179,15 @@ resumes a staged transaction using its saved ciphertext. `cancelAttachmentUpload
 discards an unfinished upload. The relay's retention policy expires any chunks
 it already received.
 
+The upload sends at most eight encrypted chunks concurrently and records
+their validated acknowledgements in order in a single durable checkpoint.
+An interrupted batch retries with identical encrypted payloads and
+idempotency keys. The optional `onCheckpoint` overload reports the number
+of acknowledged chunks. A completed upload still requires publication.
+During chunk transfer, a retryable relay rate limit triggers up to six
+cancellable waits per upload or download, doubling from one to 32 seconds.
+A persistent limit returns the relay error. No rate limits are changed.
+
 A committed typed attachment exposes `ReceivedMessage.attachment` metadata.
 Call `DirectV5Delivery.fetchAttachment(at:)` with its one-based inbox counter
 to fetch the authenticated chunks from the same relay. The method verifies the
@@ -610,6 +619,16 @@ retrieval primitives, onion packets, and mixnet policy are experimental
 research modules with no production anonymity claim. None changes direct
 relationship authentication, and ordinary messaging clients learn destination
 relays only from relationship-encrypted peer route sets.
+
+A running standard relay in Open mode can call
+`try await server.refreshOpenDiscovery(bootstrap: endpoint)` periodically
+with a public HTTPS bootstrap. The native relay uses a three-minute interval.
+The method returns the count of successful publish and query exchanges.
+With a nil bootstrap it contacts only previously validated HTTPS candidates.
+A cold, isolated relay needs a shared bootstrap or an incoming record.
+The loop requires a public TLS advertisement and private endpoints disabled.
+It samples up to four nodes per cycle. Discovery records supply hints only.
+Changing discovery configuration resets the candidate cache on next access.
 
 ## Required verification
 

@@ -64,6 +64,29 @@ final class DirectV5AttachmentUploadTests: XCTestCase {
         XCTAssertEqual(firstClear + secondClear, file)
     }
 
+    func testPartialBatchReplaysExactEncryptedChunksBeforeAdvancing() throws {
+        let binding = makeBinding()
+        let limit = Upload.checkpointChunks
+        let bytes = Data(repeating: 17, count: DirectV5Attachment.chunkSize * limit + 1)
+        var upload = try Upload(transactionID: UUID(), bytes: bytes, mimeType: mimeType, ttlSeconds: ttl, binding: binding)
+        var relay = RealtimeRelayRuntimeV1()
+        try upload.acceptCreate(relay.createMediaBlob(upload.createRequest(binding: binding), now: now),
+                                binding: binding, at: now)
+        XCTAssertThrowsError(try upload.nextUploadRequests(binding: binding, at: now, limit: limit + 1))
+        let batch = try upload.nextUploadRequests(binding: binding, at: now, limit: limit)
+        XCTAssertEqual(batch.map(\.chunkIndex), Array(0..<limit))
+        for request in batch.suffix(3).reversed() { _ = try relay.uploadMediaBlob(request, now: now) }
+        upload = try restore(upload)
+        let retry = try upload.nextUploadRequests(binding: binding, at: now + 1, limit: limit)
+        XCTAssertEqual(batch, retry)
+        for request in retry {
+            try upload.acceptUpload(relay.uploadMediaBlob(request, now: now + 1), at: now + 1)
+        }
+        let last = try restore(upload).nextUploadRequests(binding: binding, at: now + 2, limit: limit)
+        XCTAssertEqual(last.map(\.chunkIndex), [limit])
+        XCTAssertFalse(upload.isReady(at: now + 2))
+    }
+
     func testRejectsMismatchedRelayEvidenceAndInvalidRestoredProgress() throws {
         let binding = makeBinding()
         let file = Data(repeating: 0xA1, count: DirectV5Attachment.chunkSize + 1)

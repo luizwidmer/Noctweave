@@ -32,6 +32,9 @@ struct ServerConfig {
       --net-host-default-ttl-seconds <n> Default host object retention
       --noctweb-relay-suffix <label>   Optional public relay namespace suffix
       --federation-mode <mode>         solo, manual, curated, or open
+      --federation-name <name>         Shared discovery namespace
+      --open-federation-dht-node <bool> Enable signed discovery in open mode
+      --open-federation-dht-seed <url> Shared HTTPS bootstrap (repeatable)
       --advertised-endpoint <endpoint> Public tcp/tls/http/https/ws/wss endpoint
       --trusted-reverse-proxy-tls <bool> Trust TLS terminated before this raw listener
       --trusted-local-container-bridge <bool> Trust a container port published only to host loopback
@@ -125,6 +128,7 @@ struct ServerConfig {
     var coordinatorHeartbeatSeconds: Int
     var coordinatorDirectoryMaxStalenessSeconds: Int
     var relayPeerExchangeLimit: Int
+    var openFederationDHTSeeds: [RelayEndpoint]
     var openFederationDHTEnabled: Bool
     var openFederationDHTMaxRecords: Int
     var openFederationDHTMaxRecordsPerHost: Int
@@ -275,6 +279,8 @@ struct ServerConfig {
         var coordinatorHeartbeatSeconds: Int = 45
         var coordinatorDirectoryMaxStalenessSeconds: Int = 300
         var relayPeerExchangeLimit: Int = Int(environment["NOCTWEAVE_RELAY_PEER_EXCHANGE_LIMIT"] ?? "") ?? 12
+        var seedURLs = (environment["NOCTWEAVE_OPEN_FEDERATION_DHT_SEEDS"] ?? "")
+            .split(separator: ",").map(String.init)
         var openFederationDHTEnabled = parseBoolFlag(
             environment["NOCTWEAVE_OPEN_FEDERATION_DHT_NODE"] ?? "false",
             defaultValue: false
@@ -613,6 +619,8 @@ struct ServerConfig {
                 if let value = iterator.next(), let parsed = Int(value) {
                     relayPeerExchangeLimit = max(0, parsed)
                 }
+            case "--open-federation-dht-seed":
+                seedURLs.append(iterator.next() ?? "")
             case "--open-federation-dht-node":
                 if let value = iterator.next() {
                     openFederationDHTEnabled = parseBoolFlag(value, defaultValue: true)
@@ -797,6 +805,12 @@ struct ServerConfig {
             86_400
         )
         relayPeerExchangeLimit = min(max(relayPeerExchangeLimit, 0), 128)
+        let seeds = seedURLs.compactMap(parseOperatorRelayEndpoint)
+        guard seeds.count == seedURLs.count, seeds.count <= 8,
+              seeds.allSatisfy({ $0.useTLS && $0.transport == .http }) else {
+            print("[relay] Provide up to eight HTTPS DHT bootstrap URLs.")
+            exit(2)
+        }
         openFederationDHTMaxRecords = min(max(openFederationDHTMaxRecords, 1), 256)
         openFederationDHTMaxRecordsPerHost = min(
             max(openFederationDHTMaxRecordsPerHost, 1),
@@ -936,6 +950,7 @@ struct ServerConfig {
             coordinatorHeartbeatSeconds: coordinatorHeartbeatSeconds,
             coordinatorDirectoryMaxStalenessSeconds: coordinatorDirectoryMaxStalenessSeconds,
             relayPeerExchangeLimit: relayPeerExchangeLimit,
+            openFederationDHTSeeds: seeds,
             openFederationDHTEnabled: openFederationDHTEnabled,
             openFederationDHTMaxRecords: openFederationDHTMaxRecords,
             openFederationDHTMaxRecordsPerHost: openFederationDHTMaxRecordsPerHost,
@@ -1387,6 +1402,7 @@ var relayConfiguration = RelayConfiguration(
     coordinatorHeartbeatSeconds: config.coordinatorHeartbeatSeconds,
     coordinatorDirectoryMaxStalenessSeconds: config.coordinatorDirectoryMaxStalenessSeconds,
     relayPeerExchangeLimit: config.relayPeerExchangeLimit,
+    openFederationDHTSeeds: config.openFederationDHTSeeds,
     openFederationDHTEnabled: config.openFederationDHTEnabled,
     openFederationDHTMaxRecords: config.openFederationDHTMaxRecords,
     openFederationDHTMaxRecordsPerHost: config.openFederationDHTMaxRecordsPerHost,
@@ -1541,6 +1557,12 @@ do {
         }
         listeningChannels.append(httpChannel)
     }
+
+    let discovery = OpenFederationDiscoveryWorker(
+        configurations: relayConfigurationStore, store: store, keys: relayIdentityKeyMaterial
+    )
+    let discoveryTask = Task.detached(priority: .utility) { await discovery.run() }
+    defer { discoveryTask.cancel() }
 
     if let adminPort = config.adminPort, let adminToken = config.adminToken {
         if adminPort == config.port || adminPort == config.httpPort {

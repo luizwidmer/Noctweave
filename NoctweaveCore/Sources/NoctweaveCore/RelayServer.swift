@@ -1258,7 +1258,7 @@ public final class RelayServer {
                     ).count
                     info.federationDirectoryPublicKey = coordinatorDirectoryPublicKey
                 } else {
-                    let hints = knownOpenFederationPeers()
+                    let hints = await advertisedOpenPeers()
                     info.knownOpenPeers = hints.isEmpty ? nil : hints
                 }
                 guard !advertisedIdentityEndpoints(configuration: configuration).isEmpty else {
@@ -3097,7 +3097,7 @@ public final class RelayServer {
         let interval = coordinatorHeartbeatInterval()
         let ttl = max(Int(interval * 3), 60)
         var info = try makeCurrentSignedRelayInfo(at: Date())
-        let hints = knownOpenFederationPeers()
+        let hints = await advertisedOpenPeers()
         info.knownOpenPeers = hints.isEmpty ? nil : hints
         let request = RelayRequest.registerFederationNode(
             FederationNodeRegistrationRequest(
@@ -3304,6 +3304,90 @@ public final class RelayServer {
 
     private func endpointKey(_ endpoint: RelayEndpoint) -> String {
         "\(endpoint.host.lowercased()):\(endpoint.port):\(endpoint.useTLS ? 1 : 0):\(endpoint.transport.rawValue)"
+    }
+
+    // DHT entries are discovery hints only. Never add them to forwarding
+    // authorizations or to the list of namespace mutation recipients.
+    func advertisedOpenPeers() async -> [RelayEndpoint] {
+        var peers = knownOpenFederationPeers()
+        let limit = min(256, configuration.relayPeerExchangeLimit ?? 12)
+        guard let policy = openFederationDHTConfiguration(), policy.requirePublicEndpoint,
+              peers.count < limit else { return peers }
+        let records = await store.listOpenFederationDHTRecords(configuration: policy, limit: nil)
+        guard policy == openFederationDHTConfiguration() else { return [] }
+        let local = effectiveAdvertisedEndpoint()
+        for record in records where record.endpoint != local && !peers.contains(record.endpoint) {
+            guard record.endpoint.useTLS,
+                  record.relaySigningPublicKey != relayIdentityKeyMaterial?.signingPublicKey else { continue }
+            peers.append(record.endpoint)
+            if peers.count >= limit { break }
+        }
+        return peers
+    }
+
+    /// Announce to a shared bootstrap and a bounded sample of verified peers.
+    /// No operator credentials are forwarded. Call periodically while running.
+    public func refreshOpenDiscovery(bootstrap: RelayEndpoint?) async throws -> Int {
+        try await refreshOpenDiscovery(bootstrap: bootstrap) { endpoint, request in
+            try await RelayClient(endpoint: endpoint).send(request, timeout: 5)
+        }
+    }
+
+    func refreshOpenDiscovery(
+        bootstrap: RelayEndpoint?,
+        query: (RelayEndpoint, RelayRequest) async throws -> RelayResponse
+    ) async throws -> Int {
+        guard let policy = openFederationDHTConfiguration(), policy.requirePublicEndpoint,
+              configuration.kind == .standard, let local = effectiveAdvertisedEndpoint(),
+              local.useTLS, PublicRelayEndpointPolicy.permits(local) else {
+            throw OpenFederationDHTDiscoveryError.disabled
+        }
+        func checkActive() throws {
+            try Task.checkCancellation()
+            guard !workRegistry.isRetired, policy == openFederationDHTConfiguration(),
+                  local == effectiveAdvertisedEndpoint() else { throw CancellationError() }
+        }
+        try checkActive()
+        let identity = try requiredRelayIdentityKeyMaterial()
+        let key = try RelayIdentityV2.signingAlgorithm.importKeyPair(
+            privateKeyData: identity.signingPrivateKey, publicKeyData: identity.signingPublicKey
+        )
+        let record = try OpenFederationDHTRecord.signed(
+            endpoint: local, federationName: policy.federationName, signingKey: key,
+            issuedAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        )
+        let cached = await store.listOpenFederationDHTRecords(configuration: policy, limit: nil)
+        let candidates = [bootstrap].compactMap { $0 } + cached.shuffled().compactMap {
+            $0.relayIdentityDigest == record.relayIdentityDigest ? nil : $0.endpoint
+        }
+        let limit = min(12, policy.maxQueryRecords)
+        var visited = Set<String>()
+        var completed = 0
+        for peer in candidates {
+            try checkActive()
+            guard visited.count < 4 else { break }
+            guard peer != local, peer.useTLS, peer.transport == .http,
+                  visited.insert(endpointKey(peer)).inserted, PublicRelayEndpointPolicy.permits(peer) else { continue }
+            let publish = RelayRequest.publishOpenFederationDHTRecord(.init(namespace: record.namespace, record: record))
+            let list = RelayRequest.listOpenFederationDHTRecords(.init(namespace: record.namespace, limit: limit))
+            do {
+                try checkActive()
+                let response = try await query(peer, publish)
+                guard response.isResponse(to: publish), case .empty? = response.successBody else { continue }
+                try checkActive()
+                let reply = try await query(peer, list)
+                guard reply.isResponse(to: list), case .dhtRecords(let records)? = reply.successBody,
+                      records.count <= limit else { continue }
+                try checkActive()
+                _ = try await store.ingestOpenFederationDHTRecords(records.filter {
+                    $0.relayIdentityDigest != record.relayIdentityDigest && $0.endpoint.useTLS
+                }, configuration: policy)
+                completed += 1
+            } catch { try checkActive() }
+        }
+        try checkActive()
+        guard completed > 0 else { throw OpenFederationDHTDiscoveryError.transportUnavailable }
+        return completed
     }
 
     private func knownOpenFederationPeers() -> [RelayEndpoint] {

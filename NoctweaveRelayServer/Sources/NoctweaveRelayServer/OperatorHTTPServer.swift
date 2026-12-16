@@ -63,6 +63,15 @@ final class OperatorControlPlane: @unchecked Sendable {
         let uptimeSeconds = elapsed.isFinite && elapsed > 0
             ? Int(exactly: floor(elapsed)) ?? Int.max
             : 0
+        var summary = bootstrap
+        let current = configurationStore.snapshot()
+        if let policy = current.activeDHT {
+            let local = current.advertisedEndpoint.map(operatorRelayEndpointString)?.lowercased()
+            let records = relayStore.listOpenFederationDHTRecords(configuration: policy, now: now, limit: nil)
+            let peers = Set(records.map { operatorRelayEndpointString($0.endpoint).lowercased() })
+                .filter { $0 != local }
+            summary["DHT candidates"] = String(peers.count)
+        }
         return OperatorStateResponse(
             status: OperatorServerStatus(
                 softwareVersion: ServerConfig.advertisedSoftwareVersion,
@@ -71,7 +80,7 @@ final class OperatorControlPlane: @unchecked Sendable {
                 transport: transportDescription,
                 persistenceEnabled: persistence.isAvailable,
                 restartRequired: editableConfiguration.restartControlledSignature != activeRestartControlledSignature,
-                bootstrap: bootstrap
+                bootstrap: summary
             ),
             configuration: editableConfiguration
         )

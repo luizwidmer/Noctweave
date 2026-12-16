@@ -142,13 +142,21 @@ struct DirectV5AttachmentUpload: Codable, Equatable, Sendable,
     }
 
     func nextUploadRequest(binding: DirectV5Attachment.Binding, at now: Date) throws -> MediaBlobUploadRequestV1? {
+        try nextUploadRequests(binding: binding, at: now, limit: 1).first
+    }
+
+    static let checkpointChunks = 8
+
+    func nextUploadRequests(binding: DirectV5Attachment.Binding, at now: Date, limit: Int) throws -> [MediaBlobUploadRequestV1] {
         try requireLiveCreateReceipt(at: now)
-        guard uploadedChunks < chunks.count else { return nil }
-        let chunk = chunks[uploadedChunks]
-        return MediaBlobUploadRequestV1(
-            blobID: descriptor.metadata.id, blobCapability: try boundCapability(binding),
-            chunkIndex: uploadedChunks, payload: chunk.ciphertext, idempotencyKey: chunk.idempotencyKey
-        )
+        guard (1...Self.checkpointChunks).contains(limit) else { throw Failure.invalidState }
+        let end = min(chunks.count, uploadedChunks + limit)
+        guard uploadedChunks < end else { return [] }
+        let capability = try boundCapability(binding)
+        return (uploadedChunks..<end).map { index in
+            MediaBlobUploadRequestV1(blobID: descriptor.metadata.id, blobCapability: capability,
+                chunkIndex: index, payload: chunks[index].ciphertext, idempotencyKey: chunks[index].idempotencyKey)
+        }
     }
 
     mutating func acceptCreate(_ receipt: MediaBlobCreatedV1, binding: DirectV5Attachment.Binding, at now: Date) throws {
