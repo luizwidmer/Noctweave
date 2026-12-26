@@ -31,6 +31,15 @@ retain ciphertext without receiving relationship or group keys.
 
 > **Status:** 1.0 candidate. Group and call profiles remain experimental; internal reviews do not constitute an independent external audit.
 
+### Archived companion projects
+
+[NoctCord](https://github.com/luizwidmer/NoctCord),
+[NoctBoard](https://github.com/luizwidmer/NoctBoard), and
+[noctweave-net](https://github.com/luizwidmer/noctweave-net) are deprecated.
+Their GitHub repositories are archived and read-only. See the
+[archive notes](NoctweaveDocumentation/archived_companion_projects.md) for
+the scope of the deprecation.
+
 <a id="install-and-try-it"></a>
 
 ## Quick start
@@ -470,6 +479,7 @@ Technical detail lives in focused documents:
 - [coturn call traversal and deployment](NoctweaveDocumentation/coturn_call_traversal.md)
 - [Federation protocol and operations](NoctweaveDocumentation/federation_protocol_and_operations.md)
 - [Relay hardening](NoctweaveDocumentation/relay_ops_hardening_guide.md)
+- [Archived companion projects](NoctweaveDocumentation/archived_companion_projects.md)
 - [Whitepaper](NoctweaveDocumentation/noctweave_whitepaper.md)
 - [Visual identity](NoctweaveDocumentation/visual_identity.md)
 - [Application design system](NoctweaveDocumentation/visual_design_system.md)

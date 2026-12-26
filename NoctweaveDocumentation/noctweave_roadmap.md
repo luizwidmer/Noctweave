@@ -3,6 +3,10 @@
 This roadmap starts at the clean 1.0 architecture. Pre-release identities,
 wire envelopes, persisted state, and relay APIs are not migration inputs.
 
+NoctCord, NoctBoard, and the standalone noctweave-net project are deprecated
+and archived. Their app development has ended. See the
+[archive notes](archived_companion_projects.md) for details.
+
 ## Architecture baseline
 
 Completed in the architecture revision:
@@ -78,8 +82,8 @@ Completed in the architecture revision:
   across bounded federation peers;
 - authenticated one-hop federation forwarding for opaque-route appends and
   federated Noctweb name/object reads, without plaintext or user identity;
-- strict Noctweb name binding, signed name resolution, publisher-envelope
-  verification, and Browser/Lab integration through the public Core package;
+- strict Noctweb name binding, signed name resolution, and publisher-envelope
+  verification. The archived Browser and Lab apps used the public Core package;
 - throwing live PQ verification that preserves algorithm/runtime unavailability
   as retryable local failure;
 - provisional 1.0-candidate status for every unaudited direct and relay module;

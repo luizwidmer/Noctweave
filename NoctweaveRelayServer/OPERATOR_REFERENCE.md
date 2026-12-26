@@ -62,6 +62,11 @@ See [`pairing_lobby_v1.md`](../NoctweaveDocumentation/pairing_lobby_v1.md).
 
 ## Noctweave Net relay roles
 
+These roles are implemented by NoctweaveRelayServer. The standalone
+noctweave-net repository, which contained the native Noctweb Browser and Lab
+apps, is deprecated and archived. See
+[archived companion projects](../NoctweaveDocumentation/archived_companion_projects.md).
+
 Standard is the default and retains the existing Noctweave messaging surface.
 
 A passthrough relay requires authentication and at least one explicit public
@@ -574,6 +579,8 @@ without silently changing those boundaries.
 
 The console follows the same operator grouping as the native relay: Relay
 Profile, Delivery, NoctCord, Noctweb, Storage, Federation, and Privacy.
+The NoctCord section configures app-neutral collaboration modules. The
+standalone NoctCord client is [deprecated and archived](../NoctweaveDocumentation/archived_companion_projects.md).
 Presentation, timing, attachment retention, collaboration modules, wake policy,
 and federation peer policy apply live to new requests. Attachment backend,
 Noctweb host enablement, and suffix changes are explicitly marked
